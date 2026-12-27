@@ -1,0 +1,128 @@
+name: Build Experimental Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      diceframe_repo:
+        description: "DiceFrame core GitHub repo (owner/name)"
+        required: false
+        default: "diceframe/diceframe"
+      diceframe_ref:
+        description: "DiceFrame branch, tag, or commit SHA"
+        required: false
+        default: "main"
+  push:
+    branches: ["main"]
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout diceframe-android
+        uses: actions/checkout@v4
+
+      - name: Checkout DiceFrame core
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.inputs.diceframe_repo || 'diceframe/diceframe' }}
+          ref: ${{ github.event.inputs.diceframe_ref || 'main' }}
+          path: core-src
+
+      - name: Set up Python 3.13 (must match Chaquopy version)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node.js for frontend-v3 build
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: core-src/frontend-v3/package-lock.json
+
+      - name: Build frontend-v3 -> static-v3
+        working-directory: core-src/frontend-v3
+        run: |
+          npm ci
+          npm run build
+
+      - name: Sync DiceFrame core & assets into Android project
+        run: |
+          python3 scripts/sync_core.py --source core-src
+
+      - name: Resolve pydantic-core version required by pydantic-ai-slim
+        id: pydantic_ver
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          lock = Path("core-src/requirements-portable.lock")
+          ver = ""
+          if lock.is_file():
+              m = re.search(r"^pydantic-core==([^\s]+)", lock.read_text(encoding="utf-8"), re.M)
+              if m:
+                  ver = m.group(1)
+          print(f"Resolved pydantic-core from lock: {ver or '(latest matching)'}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={ver}\n")
+          PY
+
+      - name: Cache Android pydantic-core wheel
+        id: wheel_cache
+        uses: actions/cache@v4
+        with:
+          path: wheels
+          key: android-pydantic-core-cp313-arm64-${{ steps.pydantic_ver.outputs.version || 'latest' }}-v1
+
+      - name: Build pydantic-core cp313 android_arm64_v8a wheel (when cache miss)
+        if: steps.wheel_cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p wheels build-pydantic-core
+          rustup target add aarch64-linux-android
+          python3 -m pip install --upgrade pip cibuildwheel
+          SPEC="pydantic-core"
+          if [ -n "${{ steps.pydantic_ver.outputs.version }}" ]; then
+            SPEC="pydantic-core==${{ steps.pydantic_ver.outputs.version }}"
+          fi
+          python3 -m pip download --no-deps --no-binary :all: "$SPEC" -d build-pydantic-core
+          TARBALL=$(ls build-pydantic-core/pydantic_core-*.tar.gz build-pydantic-core/pydantic-core-*.tar.gz 2>/dev/null | head -n 1)
+          tar -xzf "$TARBALL" -C build-pydantic-core
+          SRC_DIR=$(find build-pydantic-core -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          CIBW_PLATFORM=android \
+          CIBW_BUILD="cp313-android_arm64_v8a" \
+          CIBW_ARCHS_ANDROID="arm64_v8a" \
+          CIBW_TEST_SKIP="*" \
+          cibuildwheel --output-dir wheels "$SRC_DIR"
+          ls -lh wheels/
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build Debug APK
+        run: |
+          BUILD_PY=$(which python3)
+          gradle assembleDebug \
+            -PDF_BUILD_PYTHON="$BUILD_PY" \
+            -PDF_VERSION_CODE="${{ github.run_number }}" \
+            -PDF_VERSION_NAME="0.1.${{ github.run_number }}-exp" \
+            --stacktrace
+          ls -lh app/build/outputs/apk/debug/
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: diceframe-android-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 14
