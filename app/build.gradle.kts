@@ -79,7 +79,8 @@ chaquopy {
             // Core runtime dependencies mirroring diceframe/requirements.txt
             // (local onnxruntime/numpy/tokenizers intentionally excluded on mobile).
             install("aiohttp>=3.9,<4")
-            install("cryptography>=43,<46")
+            // Chaquopy's prebuilt Android wheel index provides cryptography 42.0.8.
+            install("cryptography>=42,<46")
             install("edge-tts>=7.4.2,<8")
             install("Pillow>=10,<14")
             install("peewee>=4.5,<5")
