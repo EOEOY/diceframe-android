@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """One-way sync from a DiceFrame core checkout into this Android shell project.
 
-- Copies ``<source>/src`` -> ``app/src/main/python/src`` (preserving .py/.yml/.json data files).
-- Packs read-only runtime asset directories (``prompts``, ``templates``, ``legal``,
-  ``static-v3``, ``static-shared``) into ``app/src/main/assets/diceframe_assets.zip``
-  along with a SHA-256 stamp ``app/src/main/assets/diceframe_assets.sha256`` so Android
-  only re-extracts on first launch or after an app upgrade.
+Packs the complete runtime layout (``src``, ``scripts``, ``tools``, ``prompts``,
+``templates``, ``legal``, ``static-v3``, ``static-shared``) into a single
+``app/src/main/assets/diceframe_assets.zip`` alongside ``diceframe_assets.sha256``.
+
+Keeping Python packages (``src/``, ``scripts/``, ``tools/``) and read-only asset
+directories side-by-side inside the same extracted ``filesDir/app_root/`` ensures
+that every ``Path(__file__).resolve().parents[N] / "templates"`` (or ``prompts``,
+``legal``, ``tools``) lookup behaves identically to desktop/Docker deployments.
 """
 
 from __future__ import annotations
@@ -20,16 +23,22 @@ import zipfile
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-TARGET_PYTHON_SRC = REPO_ROOT / "app" / "src" / "main" / "python" / "src"
+LEGACY_PYTHON_SRC = REPO_ROOT / "app" / "src" / "main" / "python" / "src"
 TARGET_ASSETS_DIR = REPO_ROOT / "app" / "src" / "main" / "assets"
 TARGET_ASSETS_ZIP = TARGET_ASSETS_DIR / "diceframe_assets.zip"
 TARGET_ASSETS_SHA = TARGET_ASSETS_DIR / "diceframe_assets.sha256"
 
-ASSET_DIRS = (
+REQUIRED_BUNDLE_DIRS = (
+    "src",
+    "scripts",
+    "tools",
     "prompts",
     "templates",
-    "legal",
     "static-v3",
+)
+
+OPTIONAL_BUNDLE_DIRS = (
+    "legal",
     "static-shared",
 )
 
@@ -56,31 +65,15 @@ def _should_skip_file(path: Path) -> bool:
     return path.suffix.lower() in IGNORED_FILE_SUFFIXES
 
 
-def sync_python_src(source_root: Path) -> int:
-    src_dir = source_root / "src"
-    if not src_dir.is_dir():
-        raise FileNotFoundError(f"DiceFrame src directory not found: {src_dir}")
+def pack_runtime_bundle(source_root: Path) -> tuple[int, str]:
+    if LEGACY_PYTHON_SRC.exists():
+        shutil.rmtree(LEGACY_PYTHON_SRC)
 
-    if TARGET_PYTHON_SRC.exists():
-        shutil.rmtree(TARGET_PYTHON_SRC)
-    TARGET_PYTHON_SRC.mkdir(parents=True, exist_ok=True)
+    for req_name in REQUIRED_BUNDLE_DIRS:
+        req_dir = source_root / req_name
+        if not req_dir.is_dir():
+            raise FileNotFoundError(f"Required DiceFrame directory missing: {req_dir}")
 
-    copied = 0
-    for root, dirs, files in os.walk(src_dir):
-        dirs[:] = sorted(d for d in dirs if not _should_skip_dir(d))
-        rel_root = Path(root).relative_to(src_dir)
-        dest_root = TARGET_PYTHON_SRC / rel_root
-        dest_root.mkdir(parents=True, exist_ok=True)
-        for filename in sorted(files):
-            src_file = Path(root) / filename
-            if _should_skip_file(src_file):
-                continue
-            shutil.copy2(src_file, dest_root / filename)
-            copied += 1
-    return copied
-
-
-def pack_runtime_assets(source_root: Path) -> tuple[int, str]:
     static_v3_index = source_root / "static-v3" / "index.html"
     if not static_v3_index.is_file():
         raise FileNotFoundError(
@@ -92,13 +85,14 @@ def pack_runtime_assets(source_root: Path) -> tuple[int, str]:
     tmp_zip = TARGET_ASSETS_ZIP.with_suffix(".zip.tmp")
 
     file_count = 0
+    all_dirs = (*REQUIRED_BUNDLE_DIRS, *OPTIONAL_BUNDLE_DIRS)
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for asset_name in ASSET_DIRS:
-            asset_dir = source_root / asset_name
-            if not asset_dir.is_dir():
-                print(f"[warn] optional asset directory missing, skipping: {asset_dir}")
+        for dir_name in all_dirs:
+            bundle_dir = source_root / dir_name
+            if not bundle_dir.is_dir():
+                print(f"[warn] optional directory missing, skipping: {bundle_dir}")
                 continue
-            for root, dirs, files in os.walk(asset_dir):
+            for root, dirs, files in os.walk(bundle_dir):
                 dirs[:] = sorted(d for d in dirs if not _should_skip_dir(d))
                 for filename in sorted(files):
                     src_file = Path(root) / filename
@@ -120,7 +114,7 @@ def pack_runtime_assets(source_root: Path) -> tuple[int, str]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Sync DiceFrame core into diceframe-android")
+    parser = argparse.ArgumentParser(description="Sync DiceFrame core bundle into diceframe-android")
     parser.add_argument(
         "--source",
         type=Path,
@@ -134,13 +128,11 @@ def main() -> int:
         print(f"ERROR: source repo not found: {source_root}", file=sys.stderr)
         return 1
 
-    py_count = sync_python_src(source_root)
-    asset_count, sha256_hex = pack_runtime_assets(source_root)
+    file_count, sha256_hex = pack_runtime_bundle(source_root)
     zip_mb = TARGET_ASSETS_ZIP.stat().st_size / (1024 * 1024)
 
-    print(f"Synced src/: {py_count} files -> {TARGET_PYTHON_SRC}")
-    print(f"Packed assets: {asset_count} files ({zip_mb:.2f} MiB) -> {TARGET_ASSETS_ZIP}")
-    print(f"Assets SHA-256: {sha256_hex}")
+    print(f"Packed full runtime bundle: {file_count} files ({zip_mb:.2f} MiB) -> {TARGET_ASSETS_ZIP}")
+    print(f"Bundle SHA-256: {sha256_hex}")
     return 0
 
 

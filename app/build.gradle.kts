@@ -68,9 +68,8 @@ chaquopy {
             buildPython(it)
         }
 
-        // DiceFrame loads .yml locale files and .json ruleset data via Path(__file__),
-        // so `src` must be extracted to real filesystem files rather than zipimported.
-        extractPackages("src")
+        // Core Python packages (src/, scripts/, tools/) are unpacked side-by-side with
+        // templates/prompts/static-v3 under filesDir/app_root/ so relative __file__ paths match desktop.
 
         pip {
             if (localWheelsDir.isDirectory) {

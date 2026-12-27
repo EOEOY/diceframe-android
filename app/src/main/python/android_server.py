@@ -253,8 +253,14 @@ class EmbeddedDiceFrameServer:
         ):
             if key in env:
                 os.environ[key] = env[key]
-        if str(root_path) not in sys.path and (root_path / "src").is_dir():
-            sys.path.insert(0, str(root_path))
+        root_str = str(root_path)
+        if root_str in sys.path:
+            sys.path.remove(root_str)
+        sys.path.insert(0, root_str)
+        try:
+            os.chdir(root_str)
+        except OSError:
+            pass
         return env
 
     def _run_thread(
