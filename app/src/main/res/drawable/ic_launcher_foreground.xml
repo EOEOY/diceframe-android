@@ -1,16 +1,42 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Official DiceFrame brand mark ported from diceframe/docs/assets/diceframe-logo.svg
+     Scaled 1.375x (48 -> 66dp) and centered at (21, 21) inside the 108dp adaptive safe zone. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path
-        android:fillColor="#FF38BDF8"
-        android:pathData="M54,18 L86,36 L86,72 L54,90 L22,72 L22,36 Z" />
-    <path
-        android:fillColor="#FF0F172A"
-        android:pathData="M54,28 L76,41 L76,67 L54,80 L32,67 L32,41 Z" />
-    <path
-        android:fillColor="#FFE2E8F0"
-        android:pathData="M54,36 L68,64 L40,64 Z" />
+
+    <group
+        android:translateX="21"
+        android:translateY="21"
+        android:scaleX="1.375"
+        android:scaleY="1.375">
+
+        <!-- Outer golden frame (x=6..42, rx=6) -->
+        <path
+            android:pathData="M12,6 H36 A6,6 0 0,1 42,12 V36 A6,6 0 0,1 36,42 H12 A6,6 0 0,1 6,36 V12 A6,6 0 0,1 12,6 Z"
+            android:strokeColor="#FFD8AD52"
+            android:strokeWidth="1.6" />
+
+        <!-- Four corner brackets -->
+        <path
+            android:pathData="M6,13 V6 H13 M35,6 H42 V13 M42,35 V42 H35 M13,42 H6 V35"
+            android:strokeColor="#FFD8AD52"
+            android:strokeWidth="1.8"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+
+        <!-- Inner die body (x=15..33, rx=3.5) -->
+        <path
+            android:pathData="M18.5,15 H29.5 A3.5,3.5 0 0,1 33,18.5 V29.5 A3.5,3.5 0 0,1 29.5,33 H18.5 A3.5,3.5 0 0,1 15,29.5 V18.5 A3.5,3.5 0 0,1 18.5,15 Z"
+            android:fillColor="#FF251B13"
+            android:strokeColor="#FFD8AD52"
+            android:strokeWidth="1.4" />
+
+        <!-- Five golden pips -->
+        <path
+            android:fillColor="#FFD8AD52"
+            android:pathData="M18.4,20 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0 M26.4,20 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0 M22.4,24 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0 M18.4,28 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0 M26.4,28 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0" />
+    </group>
 </vector>

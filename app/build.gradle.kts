@@ -8,6 +8,20 @@ plugins {
 
 val localWheelsDir = rootProject.file("wheels")
 
+val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+    ?: project.findProperty("DF_KEYSTORE_PATH")?.toString()
+val keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+    ?: project.findProperty("DF_KEYSTORE_PASSWORD")?.toString()
+val keyAliasValue = System.getenv("ANDROID_KEY_ALIAS")
+    ?: project.findProperty("DF_KEY_ALIAS")?.toString()
+val keyPasswordValue = System.getenv("ANDROID_KEY_PASSWORD")
+    ?: project.findProperty("DF_KEY_PASSWORD")?.toString()
+val hasStableKeystore = !keystorePath.isNullOrBlank()
+    && File(keystorePath).isFile
+    && !keystorePassword.isNullOrBlank()
+    && !keyAliasValue.isNullOrBlank()
+    && !keyPasswordValue.isNullOrBlank()
+
 android {
     namespace = "io.github.eoeoy.diceframe"
     compileSdk = 35
@@ -25,6 +39,17 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasStableKeystore) {
+            create("stable") {
+                storeFile = File(keystorePath!!)
+                storePassword = keystorePassword
+                keyAlias = keyAliasValue
+                keyPassword = keyPasswordValue
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -32,9 +57,18 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (hasStableKeystore) {
+                signingConfig = signingConfigs.getByName("stable")
+            }
         }
         debug {
-            applicationIdSuffix = ".debug"
+            // When a stable keystore is configured, sign debug builds with it too
+            // so testers can upgrade in-place without losing local saves.
+            if (hasStableKeystore) {
+                signingConfig = signingConfigs.getByName("stable")
+            } else {
+                applicationIdSuffix = ".debug"
+            }
         }
     }
 

@@ -37,6 +37,38 @@ _LOG_HANDLER_INSTALLED = False
 
 _BOOTSTRAP_PATH = "/__android_bootstrap"
 _LOCAL_TOKEN_FILENAME = ".android_local_owner_token"
+_OS_LINK_PATCHED = False
+_OS_LINK_LOCK = threading.Lock()
+
+
+def _install_android_os_link_fallback(logger: logging.Logger) -> None:
+    """Fallback for Android SELinux domains where hard-linking (os.link) is denied.
+
+    DiceFrame's ``ServerIdentityStore._create`` writes a private temporary file,
+    fsyncs it, and calls ``os.link(temp, target)`` to publish atomically without
+    clobbering an existing file. Android 9+ SELinux denies ``link()`` with EACCES
+    (``PermissionError``). When that happens, preserve the exclusive-create
+    semantics by raising ``FileExistsError`` if ``dst`` already exists and
+    otherwise publishing atomically via ``os.replace(src, dst)``.
+    """
+    global _OS_LINK_PATCHED
+    if _OS_LINK_PATCHED:
+        return
+    original_link = os.link
+
+    def _safe_link(src, dst, *args, **kwargs):  # type: ignore[no-untyped-def]
+        try:
+            return original_link(src, dst, *args, **kwargs)
+        except PermissionError:
+            with _OS_LINK_LOCK:
+                dst_path = Path(os.fspath(dst))
+                if dst_path.exists():
+                    raise FileExistsError(17, "File exists", os.fspath(dst)) from None
+                os.replace(src, dst)
+                logger.debug("os.link denied by SELinux; atomically published %s via os.replace", dst_path.name)
+
+    os.link = _safe_link  # type: ignore[assignment]
+    _OS_LINK_PATCHED = True
 
 
 class _RingBufferLogHandler(logging.Handler):
@@ -113,6 +145,7 @@ class EmbeddedDiceFrameServer:
         startup_timeout_sec: float = 90.0,
     ) -> dict[str, Any]:
         logger = _install_log_capture()
+        _install_android_os_link_fallback(logger)
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 if self._state == "ready":

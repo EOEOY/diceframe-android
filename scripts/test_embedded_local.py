@@ -65,22 +65,35 @@ def main() -> int:
         with zipfile.ZipFile(bundle_zip, "r") as zf:
             zf.extractall(tmp_root)
 
-        print(f"[2/6] Starting embedded server against isolated app_root ...")
-        raw = android_server.start_server(str(tmp_root), str(tmp_data), port=0)
+        print(f"[2/6] Starting embedded server against isolated app_root (with SELinux os.link EACCES simulation) ...")
+        import os as _os
+
+        _real_link = _os.link
+
+        def _deny_link(src, dst, *a, **kw):
+            raise PermissionError(13, "Permission denied (simulated Android SELinux)", str(src))
+
+        _os.link = _deny_link  # type: ignore[assignment]
+        android_server._OS_LINK_PATCHED = False
+        try:
+            raw = android_server.start_server(str(tmp_root), str(tmp_data), port=0)
+        finally:
+            if _os.link is _deny_link:
+                _os.link = _real_link
         status = json.loads(raw)
         print(f"      Ready: url={status['url']}, version={status['version']}")
         assert status["ok"] is True
         assert status["port"] > 0
 
         base = status["url"]
-        print(f"[3/6] Probing {base}/api/config ...")
+        print(f"[3/6] Probing anonymous {base}/api/config ...")
         code, body = _http_request(f"{base}/api/config")
         assert code == 200
         cfg = json.loads(body)
         assert cfg.get("embedded_mobile") is True
-        print(f"      /api/config OK: version={cfg.get('server_version')}")
+        print(f"      anonymous /api/config OK: version={cfg.get('server_version')}")
 
-        print("[4/6] Verifying one-time /__android_bootstrap + owner auth + /api/rules ...")
+        print("[4/6] Verifying one-time /__android_bootstrap + owner auth + server_instance_id + /api/rules ...")
         code, bootstrap_html = _http_request(status["bootstrap_url"])
         assert code == 200
         match = re.search(r"trpg_access_token',\"([^\"]+)\"", bootstrap_html)
@@ -96,6 +109,15 @@ def main() -> int:
         auth_headers = {"Authorization": f"Bearer {token}"}
         code, login_body = _http_request(f"{base}/api/login", method="POST", headers=auth_headers)
         assert code == 200 and json.loads(login_body).get("ok") is True
+
+        code, authed_cfg_body = _http_request(f"{base}/api/config", headers=auth_headers)
+        assert code == 200
+        authed_cfg = json.loads(authed_cfg_body)
+        assert str(authed_cfg.get("server_instance_id") or "").startswith("srv-"), (
+            f"missing server_instance_id under os.link fallback: {authed_cfg}"
+        )
+        assert (tmp_data / "server_identity.json").is_file()
+        print(f"      owner /api/config OK: server_instance_id={authed_cfg['server_instance_id']}")
 
         code, rules_body = _http_request(f"{base}/api/rules", headers=auth_headers)
         assert code == 200

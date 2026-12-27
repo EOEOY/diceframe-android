@@ -1,4 +1,4 @@
-name: Build Experimental Android APK
+name: Build DiceFrame Android APK
 
 on:
   workflow_dispatch:
@@ -11,8 +11,18 @@ on:
         description: "DiceFrame branch, tag, or commit SHA"
         required: false
         default: "main"
+      publish_release:
+        description: "Publish APK as a GitHub Pre-Release on this repo"
+        type: boolean
+        required: false
+        default: false
+  repository_dispatch:
+    types: [diceframe-core-updated]
   push:
     branches: ["main"]
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
@@ -26,9 +36,32 @@ jobs:
       - name: Checkout DiceFrame core
         uses: actions/checkout@v4
         with:
-          repository: ${{ github.event.inputs.diceframe_repo || 'diceframe/diceframe' }}
-          ref: ${{ github.event.inputs.diceframe_ref || 'main' }}
+          repository: ${{ github.event.client_payload.diceframe_repo || github.event.inputs.diceframe_repo || 'diceframe/diceframe' }}
+          ref: ${{ github.event.client_payload.diceframe_ref || github.event.inputs.diceframe_ref || 'main' }}
           path: core-src
+
+      - name: Resolve DiceFrame core version metadata
+        id: core_meta
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          ver_file = Path("core-src/src/version.py")
+          core_ver = "0.0.0"
+          if ver_file.is_file():
+              m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', ver_file.read_text(encoding="utf-8"))
+              if m:
+                  core_ver = m.group(1)
+
+          sha = subprocess.check_output(["git", "-C", "core-src", "rev-parse", "--short", "HEAD"], text=True).strip()
+          print(f"DiceFrame core version: {core_ver} ({sha})")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={core_ver}\n")
+              fh.write(f"sha={sha}\n")
+          PY
 
       - name: Set up Python 3.13 (must match Chaquopy version)
         uses: actions/setup-python@v5
@@ -88,6 +121,21 @@ jobs:
             --out-dir wheels
           ls -lh wheels/
 
+      - name: Decode stable signing keystore (if configured in Secrets)
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "${{ runner.temp }}/diceframe-signing.p12"
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "path=${{ runner.temp }}/diceframe-signing.p12" >> "$GITHUB_OUTPUT"
+            echo "Stable release signing enabled."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "No ANDROID_KEYSTORE_BASE64 secret configured; falling back to ephemeral debug signing."
+          fi
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -99,20 +147,56 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
-      - name: Build Debug APK
+      - name: Build APK
+        id: build
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           BUILD_PY=$(which python3)
-          gradle assembleDebug \
+          CORE_VER="${{ steps.core_meta.outputs.version }}"
+          CORE_SHA="${{ steps.core_meta.outputs.sha }}"
+          VER_NAME="${CORE_VER}-android.${{ github.run_number }}"
+
+          if [ "${{ steps.signing.outputs.enabled }}" = "true" ]; then
+            TASK="assembleRelease"
+            RAW_APK="app/build/outputs/apk/release/app-release.apk"
+            OUT_NAME="diceframe-android-${CORE_VER}-b${{ github.run_number }}-${CORE_SHA}.apk"
+          else
+            TASK="assembleDebug"
+            RAW_APK="app/build/outputs/apk/debug/app-debug.apk"
+            OUT_NAME="diceframe-android-${CORE_VER}-b${{ github.run_number }}-${CORE_SHA}-debug.apk"
+          fi
+
+          gradle "$TASK" \
             -PDF_BUILD_PYTHON="$BUILD_PY" \
             -PDF_VERSION_CODE="${{ github.run_number }}" \
-            -PDF_VERSION_NAME="0.1.${{ github.run_number }}-exp" \
+            -PDF_VERSION_NAME="$VER_NAME" \
             --stacktrace
-          cp app/build/outputs/apk/debug/app-debug.apk "app/build/outputs/apk/debug/diceframe-android-0.1.${{ github.run_number }}-debug.apk"
-          ls -lh app/build/outputs/apk/debug/
 
-      - name: Upload Debug APK Artifact
+          mkdir -p dist-out
+          cp "$RAW_APK" "dist-out/$OUT_NAME"
+          echo "apk_path=dist-out/$OUT_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$OUT_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
+          ls -lh dist-out/
+
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: diceframe-android-debug-apk
-          path: app/build/outputs/apk/debug/diceframe-android-*.apk
+          name: diceframe-android-apk
+          path: ${{ steps.build.outputs.apk_path }}
           retention-days: 14
+
+      - name: Publish Pre-Release (optional)
+        if: github.event.inputs.publish_release == 'true' || github.event_name == 'repository_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.core_meta.outputs.version }}-android.${{ github.run_number }}"
+          gh release create "$TAG" "${{ steps.build.outputs.apk_path }}" \
+            --prerelease \
+            --title "DiceFrame Android ${{ steps.build.outputs.version_name }}" \
+            --notes "Built from \`diceframe/diceframe\` @ \`${{ steps.core_meta.outputs.sha }}\` (core v${{ steps.core_meta.outputs.version }})."

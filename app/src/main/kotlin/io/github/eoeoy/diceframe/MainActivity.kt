@@ -125,7 +125,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildLayout() {
         rootContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#0F172A"))
+            setBackgroundColor(Color.parseColor("#120F0C"))
         }
 
         webView = WebView(this).apply {
@@ -141,7 +141,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setPadding(dp(24), dp(36), dp(24), dp(24))
-            setBackgroundColor(Color.parseColor("#0F172A"))
+            setBackgroundColor(Color.parseColor("#120F0C"))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
