@@ -9,11 +9,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
@@ -37,6 +39,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
 
@@ -91,7 +97,14 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+
         buildLayout()
+        applySystemBarInsets()
         configureWebView()
         setupBackNavigation()
         requestOptionalNotificationPermission()
@@ -200,27 +213,89 @@ class MainActivity : AppCompatActivity() {
         overlayView.addView(buttonRow)
         rootContainer.addView(overlayView)
 
-        // Compact floating pill to access engine menu (logs / switch local<->remote / restart)
+        // Compact draggable pill to access engine menu without blocking top/bottom UI bars
         floatingMenuButton = TextView(this).apply {
             text = "DF"
             textSize = 11f
             setTextColor(Color.parseColor("#E2E8F0"))
-            setBackgroundColor(Color.parseColor("#881E293B"))
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#B31E293B"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#66475569"))
+            }
+            setPadding(dp(11), dp(7), dp(11), dp(7))
             gravity = Gravity.CENTER
-            setOnClickListener { showHostOptionsDialog() }
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.END,
+                Gravity.CENTER_VERTICAL or Gravity.END,
             ).apply {
-                topMargin = dp(36)
-                marginEnd = dp(10)
+                marginEnd = dp(8)
             }
+            installDraggableClick(this) { showHostOptionsDialog() }
         }
         rootContainer.addView(floatingMenuButton)
 
         setContentView(rootContainer)
+    }
+
+    private fun applySystemBarInsets() {
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, windowInsets ->
+            val safeBars = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime())
+            view.setPadding(
+                safeBars.left,
+                safeBars.top,
+                safeBars.right,
+                maxOf(safeBars.bottom, ime.bottom),
+            )
+            windowInsets
+        }
+        ViewCompat.requestApplyInsets(rootContainer)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun installDraggableClick(target: View, onClick: () -> Unit) {
+        var downRawX = 0f
+        var downRawY = 0f
+        var startTx = 0f
+        var startTy = 0f
+        var dragging = false
+        val slop = dp(6).toFloat()
+
+        target.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startTx = v.translationX
+                    startTy = v.translationY
+                    dragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!dragging && (abs(dx) > slop || abs(dy) > slop)) {
+                        dragging = true
+                    }
+                    if (dragging) {
+                        v.translationX = startTx + dx
+                        v.translationY = startTy + dy
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!dragging) {
+                        onClick()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
