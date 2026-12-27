@@ -76,28 +76,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: wheels
-          key: android-pydantic-core-cp313-arm64-${{ steps.pydantic_ver.outputs.version || 'latest' }}-v1
+          key: android-pydantic-core-cp313-arm64-${{ steps.pydantic_ver.outputs.version || 'latest' }}-v2
 
       - name: Build pydantic-core cp313 android_arm64_v8a wheel (when cache miss)
         if: steps.wheel_cache.outputs.cache-hit != 'true'
         run: |
-          mkdir -p wheels build-pydantic-core
           rustup target add aarch64-linux-android
-          python3 -m pip install --upgrade pip cibuildwheel
-          SPEC="pydantic-core"
-          if [ -n "${{ steps.pydantic_ver.outputs.version }}" ]; then
-            SPEC="pydantic-core==${{ steps.pydantic_ver.outputs.version }}"
-          fi
-          python3 -m pip download --no-deps --no-binary :all: "$SPEC" -d build-pydantic-core
-          TARBALL=$(ls build-pydantic-core/pydantic_core-*.tar.gz build-pydantic-core/pydantic-core-*.tar.gz 2>/dev/null | head -n 1)
-          tar -xzf "$TARBALL" -C build-pydantic-core
-          SRC_DIR=$(find build-pydantic-core -mindepth 1 -maxdepth 1 -type d | head -n 1)
-          CIBW_PLATFORM=android \
-          CIBW_BUILD="cp313-android_arm64_v8a" \
-          CIBW_ARCHS_ANDROID="arm64_v8a" \
-          CIBW_ENVIRONMENT_ANDROID='MATURIN_PEP517_ARGS="--target aarch64-linux-android --strip"' \
-          CIBW_TEST_SKIP="*" \
-          cibuildwheel --output-dir wheels "$SRC_DIR"
+          python3 -m pip install --upgrade pip "maturin>=1.15,<2"
+          python3 scripts/build_pydantic_core_android_wheel.py \
+            --version "${{ steps.pydantic_ver.outputs.version }}" \
+            --out-dir wheels
           ls -lh wheels/
 
       - name: Set up JDK 17
