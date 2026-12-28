@@ -10,8 +10,10 @@ import android.provider.MediaStore
 import android.util.Base64
 import android.widget.Toast
 import androidx.core.content.FileProvider
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ExecutorService
@@ -27,7 +29,7 @@ object NativeFileExporter {
 
     private const val DOWNLOAD_SUBDIR = "DiceFrame"
     private const val EXPORT_CACHE_DIR = "exports"
-    private const val MAX_BASE64_EXPORT_BYTES = 64 * 1024 * 1024
+    private const val MAX_EXPORT_BYTES = 64 * 1024 * 1024
 
     data class SavedExport(
         val displayName: String,
@@ -54,8 +56,8 @@ object NativeFileExporter {
         executor.execute {
             runCatching {
                 val estimatedBytes = (base64Data.length * 3L) / 4L
-                require(estimatedBytes <= MAX_BASE64_EXPORT_BYTES) {
-                    "Export exceeds ${MAX_BASE64_EXPORT_BYTES / (1024 * 1024)} MB limit"
+                require(estimatedBytes <= MAX_EXPORT_BYTES) {
+                    "Export exceeds ${MAX_EXPORT_BYTES / (1024 * 1024)} MB limit"
                 }
                 val bytes = Base64.decode(base64Data, Base64.DEFAULT)
                 val filename = sanitizeFilename(rawFilename)
@@ -95,7 +97,7 @@ object NativeFileExporter {
                 try {
                     val code = conn.responseCode
                     require(code in 200..299) { "HTTP $code" }
-                    val bytes = conn.inputStream.use { it.readBytes() }
+                    val bytes = conn.inputStream.use { readBoundedBytes(it, MAX_EXPORT_BYTES) }
                     val filename = sanitizeFilename(fallbackFilename)
                     val mime = rawMimeType.ifBlank {
                         conn.contentType?.substringBefore(';')?.trim().orEmpty().ifBlank { "application/octet-stream" }
@@ -193,9 +195,23 @@ object NativeFileExporter {
         }
     }
 
+    private fun readBoundedBytes(input: InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val read = input.read(buf)
+            if (read <= 0) break
+            total += read
+            require(total <= maxBytes) { "Export exceeds ${maxBytes / (1024 * 1024)} MB limit" }
+            out.write(buf, 0, read)
+        }
+        return out.toByteArray()
+    }
+
     private fun showSavedDialog(activity: Activity, saved: SavedExport) {
         if (activity.isFinishing || activity.isDestroyed) return
-        DfSheetDialog.showMessage(
+        DfSheetDialog.showConfirm(
             activity = activity,
             title = HostStrings.t("export_saved_title"),
             message = HostStrings.t("export_saved_msg", saved.displayName, saved.displayLocation),

@@ -91,7 +91,13 @@ class MainActivity : AppCompatActivity() {
         val callback = fileChooserCallback
         fileChooserCallback = null
         if (callback == null) return@registerForActivityResult
-        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        val data = result.data
+        val uris = if (result.resultCode == RESULT_OK && data?.clipData != null) {
+            val clip = data.clipData!!
+            Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+        } else {
+            WebChromeClient.FileChooserParams.parseResult(result.resultCode, data)
+        }
         callback.onReceiveValue(uris)
     }
 
