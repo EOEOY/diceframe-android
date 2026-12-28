@@ -47,6 +47,8 @@ import androidx.core.view.WindowInsetsCompat
 import com.diceframe.app.capabilities.CapabilityCatalog
 import com.diceframe.app.capabilities.CapabilityDependencies
 import com.diceframe.app.capabilities.CoreHostActions
+import com.diceframe.app.capabilities.NfcCapability
+import com.diceframe.app.capabilities.ShakeDiceCapability
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
@@ -73,7 +75,11 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     private lateinit var webViewHealth: WebViewHealthInfo
     private lateinit var nativeAudioRecorder: NativeAudioRecorder
     private lateinit var localCardVault: LocalCardVaultBridge
+    private lateinit var shakeDiceDetector: ShakeDiceDetector
+    private lateinit var nfcController: NfcController
     private lateinit var bridgeHost: AndroidBridgeHost
+    private var shakeTestProgress: DfSheetDialog.ProgressHandle? = null
+    private var nfcSessionProgress: DfSheetDialog.ProgressHandle? = null
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val dimFloatingButtonRunnable = Runnable {
@@ -208,6 +214,106 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                 }
             },
         )
+        shakeDiceDetector = ShakeDiceDetector(this) { signal ->
+            runOnUiThread {
+                val cap = if (::bridgeHost.isInitialized) {
+                    bridgeHost.registry.modules().filterIsInstance<ShakeDiceCapability>().firstOrNull()
+                } else {
+                    null
+                }
+                cap?.handleSensorSignal(signal)
+                if (shakeTestProgress != null) {
+                    when (signal) {
+                        is ShakeSignal.Progress -> {
+                            shakeTestProgress?.updateMessage(
+                                String.format("感受到骰子摇晃…（峰值 %.1f m/s²）", signal.peakAccel)
+                            )
+                        }
+                        is ShakeSignal.Commit -> {
+                            shakeDiceDetector.setArmed(false)
+                            shakeTestProgress?.dismiss()
+                            shakeTestProgress = null
+                            val rolled = (1..20).random()
+                            if (rolled == 20) hapticsManager.playEvent("critical", force = true)
+                            else if (rolled == 1) hapticsManager.playEvent("fumble", force = true)
+                            DfSheetDialog.showConfirm(
+                                activity = this,
+                                title = "摇骰出目：d20 = $rolled",
+                                message = String.format(
+                                    "峰值加速度：%.1f m/s²\n持续时长：%d ms\n\n摇一摇传感器与 HD 震动联动正常！",
+                                    signal.peakAccel,
+                                    signal.durationMs,
+                                ),
+                                positiveText = "再摇一次",
+                                onPositive = { launchShakeTestSession() },
+                                negativeText = HostStrings.t("close"),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        nfcController = NfcController(
+            activity = this,
+            ioExecutor = ioExecutor,
+            haptics = hapticsManager,
+            onPayloadReceived = { envelope, source ->
+                nfcSessionProgress?.dismiss()
+                nfcSessionProgress = null
+                val cap = if (::bridgeHost.isInitialized) {
+                    bridgeHost.registry.modules().filterIsInstance<NfcCapability>().firstOrNull()
+                } else {
+                    null
+                }
+                cap?.emitPayloadReceived(envelope, source)
+                handleNativeNfcEnvelope(envelope, source)
+            },
+            onWriteCompleted = { res ->
+                nfcSessionProgress?.dismiss()
+                nfcSessionProgress = null
+                val cap = if (::bridgeHost.isInitialized) {
+                    bridgeHost.registry.modules().filterIsInstance<NfcCapability>().firstOrNull()
+                } else {
+                    null
+                }
+                cap?.emitWriteCompleted(res)
+                res.onSuccess { bytes ->
+                    Toast.makeText(this, "NFC 实体卡写入成功（$bytes 字节）", Toast.LENGTH_LONG).show()
+                }.onFailure { err ->
+                    DfSheetDialog.showConfirm(
+                        activity = this,
+                        title = "NFC 写入失败",
+                        message = err.message ?: HostStrings.t("unknown_error"),
+                        positiveText = HostStrings.t("ok"),
+                        danger = true,
+                    )
+                }
+            },
+            onHceSent = { label ->
+                nfcSessionProgress?.dismiss()
+                nfcSessionProgress = null
+                val cap = if (::bridgeHost.isInitialized) {
+                    bridgeHost.registry.modules().filterIsInstance<NfcCapability>().firstOrNull()
+                } else {
+                    null
+                }
+                cap?.emitHceSent(label)
+                Toast.makeText(
+                    this,
+                    if (label.isNotBlank()) "碰一碰发送完成：$label" else "NFC 碰一碰发送完成",
+                    Toast.LENGTH_LONG,
+                ).show()
+            },
+            onSessionError = { errMsg ->
+                val cap = if (::bridgeHost.isInitialized) {
+                    bridgeHost.registry.modules().filterIsInstance<NfcCapability>().firstOrNull()
+                } else {
+                    null
+                }
+                cap?.emitError(errMsg)
+                Toast.makeText(this, errMsg, Toast.LENGTH_LONG).show()
+            },
+        )
 
         configureImmersiveSystemBars()
         buildLayout()
@@ -249,6 +355,10 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     }
 
     override fun onPause() {
+        shakeTestProgress?.dismiss()
+        shakeTestProgress = null
+        nfcSessionProgress?.dismiss()
+        nfcSessionProgress = null
         bridgeHost.onPause()
         super.onPause()
     }
@@ -579,6 +689,8 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                 onNativeIncomingFile = { payload ->
                     handleNativeIncomingFile(payload)
                 },
+                shakeDiceDetector = shakeDiceDetector,
+                nfcController = nfcController,
             ),
         )
 
@@ -998,6 +1110,18 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                 subtitle = if (hapticsManager.isEnabled) "${hapticsManager.tier.wireValue} · 已开" else "已关闭 · 点此试震",
             ) { showHapticsTestSheet() },
             DfSheetDialog.TileItem(
+                title = "摇一摇掷骰",
+                subtitle = if (!shakeDiceDetector.isHardwareAvailable) "无传感器" else if (hostPrefs.shakeDiceEnabled) "已开 · 试摇 d20" else "已关闭",
+            ) { showShakeDiceSheet() },
+            DfSheetDialog.TileItem(
+                title = "NFC 碰一碰",
+                subtitle = when {
+                    !nfcController.isSupported -> "设备不支持 NFC"
+                    !nfcController.isEnabled -> "NFC 未开启"
+                    else -> "读卡 / 写卡 / 碰一碰传卡"
+                },
+            ) { showNfcToolsSheet() },
+            DfSheetDialog.TileItem(
                 title = "本机角色卡库",
                 subtitle = "查看 / 微信分享本机角色卡",
             ) { showLocalCardVaultSheet() },
@@ -1042,6 +1166,232 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             quickTiles = quickTiles,
             secondaryRow = logRow,
         )
+    }
+
+    private fun showShakeDiceSheet() {
+        val items = mutableListOf(
+            DfSheetDialog.ActionItem(
+                title = if (hostPrefs.shakeDiceEnabled) "摇一摇掷骰开关：已开启" else "摇一摇掷骰开关：已关闭",
+                subtitle = "检定卡激活时摇动手机掷骰，退后台自动关闭零耗电",
+                badge = if (hostPrefs.shakeDiceEnabled) "ON" else "OFF",
+                accent = hostPrefs.shakeDiceEnabled,
+            ) {
+                hostPrefs.shakeDiceEnabled = !hostPrefs.shakeDiceEnabled
+                if (!hostPrefs.shakeDiceEnabled) shakeDiceDetector.setArmed(false)
+                showShakeDiceSheet()
+            }
+        )
+        if (shakeDiceDetector.isHardwareAvailable) {
+            items.add(
+                DfSheetDialog.ActionItem(
+                    title = "立刻试摇一枚 d20",
+                    subtitle = "实测线性加速度识别 + 骰盅滚动震动 + 出目反馈",
+                    badge = "试摇",
+                    accent = true,
+                ) { launchShakeTestSession() }
+            )
+        }
+        DfSheetDialog.showActionSheet(
+            activity = this,
+            title = "摇一摇掷骰",
+            subtitle = if (shakeDiceDetector.isHardwareAvailable) "传感器就绪 · 灵敏度 ${shakeDiceDetector.sensitivity.wireValue}" else "当前设备无加速度传感器",
+            items = items,
+        )
+    }
+
+    private fun launchShakeTestSession() {
+        if (!shakeDiceDetector.isHardwareAvailable) {
+            Toast.makeText(this, "当前设备不支持加速度传感器", Toast.LENGTH_SHORT).show()
+            return
+        }
+        shakeDiceDetector.setArmed(true, isForeground = true)
+        shakeTestProgress?.dismiss()
+        shakeTestProgress = DfSheetDialog.showProgress(
+            activity = this,
+            title = "摇一摇试掷 d20",
+            message = "请握稳手机轻摇两下后停手…",
+        )
+    }
+
+    private fun showNfcToolsSheet() {
+        val st = nfcController.status()
+        if (!st.supported) {
+            DfSheetDialog.showConfirm(
+                activity = this,
+                title = "NFC 不可用",
+                message = "当前设备硬件不支持 NFC。你仍可使用「扫一扫」或「本机角色卡库 → 系统分享」跨设备传卡。",
+                positiveText = HostStrings.t("ok"),
+            )
+            return
+        }
+        if (!st.enabled) {
+            DfSheetDialog.showConfirm(
+                activity = this,
+                title = "请先开启系统 NFC",
+                message = "检测到设备支持 NFC，但系统 NFC 开关尚未打开。",
+                positiveText = "前往系统 NFC 设置",
+                onPositive = { nfcController.openNfcSettings() },
+                negativeText = HostStrings.t("cancel"),
+            )
+            return
+        }
+        val items = mutableListOf(
+            DfSheetDialog.ActionItem(
+                title = "读取实体 NFC 卡 / 接收碰一碰",
+                subtitle = "贴近实体 NTAG 角色卡、线索卡，或另一台正在分享的 DiceFrame 手机",
+                badge = "读取",
+                accent = true,
+            ) { startNativeNfcRead() },
+        )
+        if (st.hceSupported) {
+            items.add(
+                DfSheetDialog.ActionItem(
+                    title = "碰一碰分享本机角色卡（手机 ↔ 手机）",
+                    subtitle = "离线 HCE 分包传输完整角色卡，自动防系统钱包抢占",
+                    badge = "HCE",
+                ) { pickLocalCardForNfc(writePhysicalTag = false) }
+            )
+        }
+        items.add(
+            DfSheetDialog.ActionItem(
+                title = "写入实体 NFC 角色卡（NTAG215/216）",
+                subtitle = "将精简角色卡写入实体贴纸或立牌底座，面团一碰入座",
+                badge = "写卡",
+            ) { pickLocalCardForNfc(writePhysicalTag = true) }
+        )
+        DfSheetDialog.showActionSheet(
+            activity = this,
+            title = "NFC 近场玩法",
+            subtitle = if (st.hceSupported) "支持实体 NTAG 读写与手机 HCE 碰一碰" else "支持实体 NTAG 读写",
+            items = items,
+        )
+    }
+
+    private fun startNativeNfcRead() {
+        nfcController.startReadSession()
+            .onFailure { err ->
+                Toast.makeText(this, err.message ?: "无法开启 NFC 读取", Toast.LENGTH_LONG).show()
+            }
+            .onSuccess {
+                nfcSessionProgress?.dismiss()
+                nfcSessionProgress = DfSheetDialog.showProgress(
+                    activity = this,
+                    title = "等待 NFC 贴近…",
+                    message = "请将手机背面 NFC 感应区贴近实体卡片或另一台 DiceFrame 手机。",
+                )
+            }
+    }
+
+    private fun pickLocalCardForNfc(writePhysicalTag: Boolean) {
+        ioExecutor.execute {
+            val result = localCardVault.listCards()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                result.onFailure { err ->
+                    Toast.makeText(this, "读取本机角色卡库失败：${err.message}", Toast.LENGTH_LONG).show()
+                }.onSuccess { listRes ->
+                    val arr = listRes.cards
+                    if (arr.length() == 0) {
+                        Toast.makeText(this, "本机角色卡库为空，请先建卡或导入角色卡", Toast.LENGTH_LONG).show()
+                        return@onSuccess
+                    }
+                    val items = mutableListOf<DfSheetDialog.ActionItem>()
+                    for (i in 0 until arr.length()) {
+                        val card = arr.optJSONObject(i) ?: continue
+                        val name = card.optString("character_name", "").ifBlank { "未命名角色" }
+                        items.add(
+                            DfSheetDialog.ActionItem(
+                                title = name,
+                                subtitle = if (writePhysicalTag) "点击后贴近空白 NTAG215/216 标签写入" else "点击开启 60 秒碰一碰分享",
+                                badge = if (writePhysicalTag) "写卡" else "碰一碰",
+                            ) {
+                                val envelope = NfcEnvelope(type = "card", payload = card.toString())
+                                if (writePhysicalTag) {
+                                    nfcController.startWriteTagSession(envelope)
+                                        .onFailure { err -> Toast.makeText(this, err.message ?: "写卡失败", Toast.LENGTH_LONG).show() }
+                                        .onSuccess {
+                                            nfcSessionProgress?.dismiss()
+                                            nfcSessionProgress = DfSheetDialog.showProgress(
+                                                activity = this,
+                                                title = "等待贴近实体 NFC 卡…",
+                                                message = "准备写入角色「$name」，请将手机贴近 NTAG 标签并保持 1 秒。",
+                                            )
+                                        }
+                                } else {
+                                    nfcController.startHceShareSession(envelope, ttlSec = 60, label = name)
+                                        .onFailure { err -> Toast.makeText(this, err.message ?: "开启碰一碰失败", Toast.LENGTH_LONG).show() }
+                                        .onSuccess {
+                                            nfcSessionProgress?.dismiss()
+                                            nfcSessionProgress = DfSheetDialog.showProgress(
+                                                activity = this,
+                                                title = "碰一碰分享中（60 秒）",
+                                                message = "角色「$name」已就绪！请让对方打开「NFC 碰一碰 → 读取」后两机背靠背贴近。",
+                                            )
+                                        }
+                                }
+                            }
+                        )
+                    }
+                    DfSheetDialog.showActionSheet(
+                        activity = this,
+                        title = if (writePhysicalTag) "选择要写入实体卡的角色" else "选择要碰一碰分享的角色",
+                        subtitle = "共 ${items.size} 张本机角色卡",
+                        items = items,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handleNativeNfcEnvelope(envelope: NfcEnvelope, source: String) {
+        val srcLabel = if (source == "hce_peer") "手机碰一碰" else "实体 NFC 卡"
+        when (envelope.type) {
+            "invite" -> handleScannedOrDeepLinkPayload(envelope.payload)
+            "card" -> {
+                val parsed = runCatching { JSONObject(envelope.payload) }.getOrNull()
+                val name = parsed?.optString("character_name", "")?.trim()
+                    ?.ifEmpty { parsed.optString("name", "").trim() }
+                    .orEmpty()
+                if (parsed == null || name.isEmpty()) {
+                    Toast.makeText(this, "收到来自$srcLabel 的 NFC 数据", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                DfSheetDialog.showConfirm(
+                    activity = this,
+                    title = "收到 NFC 角色卡",
+                    message = "来源：$srcLabel\n角色名：$name\n\n是否保存到手机本机角色卡库？",
+                    positiveText = "存入本机库",
+                    onPositive = {
+                        ioExecutor.execute {
+                            val res = localCardVault.saveCard(parsed)
+                            runOnUiThread {
+                                res.onSuccess {
+                                    hapticsManager.playEvent("check-pass")
+                                    Toast.makeText(this, "已存入本机角色卡库：$name", Toast.LENGTH_SHORT).show()
+                                }.onFailure { err ->
+                                    Toast.makeText(this, "保存失败：${err.message}", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    },
+                    negativeText = HostStrings.t("cancel"),
+                )
+            }
+            else -> {
+                DfSheetDialog.showTextViewer(
+                    activity = this,
+                    title = "NFC 数据（$srcLabel · ${envelope.type}）",
+                    content = envelope.payload,
+                    monospace = false,
+                    actionText = "复制内容",
+                    onAction = {
+                        val cm = getSystemService(ClipboardManager::class.java)
+                        cm.setPrimaryClip(ClipData.newPlainText("diceframe-nfc", envelope.payload))
+                        Toast.makeText(this, HostStrings.t("copied"), Toast.LENGTH_SHORT).show()
+                    },
+                )
+            }
+        }
     }
 
     private fun showHapticsTestSheet() {

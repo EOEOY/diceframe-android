@@ -9,6 +9,8 @@ import com.diceframe.app.IncomingFilePayload
 import com.diceframe.app.LocalCardVaultBridge
 import com.diceframe.app.NativeAudioRecorder
 import com.diceframe.app.NativeCapabilityModule
+import com.diceframe.app.NfcController
+import com.diceframe.app.ShakeDiceDetector
 import com.diceframe.app.WebViewHealthInfo
 import java.util.concurrent.ExecutorService
 
@@ -25,6 +27,8 @@ data class CapabilityDependencies(
     val ensureRecordAudioPermission: (onResult: (granted: Boolean) -> Unit) -> Unit,
     val localCardVault: LocalCardVaultBridge,
     val onNativeIncomingFile: ((IncomingFilePayload) -> Unit)? = null,
+    val shakeDiceDetector: ShakeDiceDetector,
+    val nfcController: NfcController,
 )
 
 /**
@@ -46,6 +50,8 @@ object CapabilityCatalog {
         NativeAudioCapability::class.java.name,
         LocalCardVaultCapability::class.java.name,
         FileShareCapability::class.java.name,
+        ShakeDiceCapability::class.java.name,
+        NfcCapability::class.java.name,
     )
 
     fun createModules(deps: CapabilityDependencies): List<NativeCapabilityModule> {
@@ -57,6 +63,8 @@ object CapabilityCatalog {
             NativeAudioCapability(deps.audioRecorder, deps.ensureRecordAudioPermission),
             LocalCardVaultCapability(deps.localCardVault, deps.ioExecutor),
             FileShareCapability(deps.activity, deps.ioExecutor, deps.onNativeIncomingFile),
+            ShakeDiceCapability(deps.prefs, deps.haptics, deps.shakeDiceDetector),
+            NfcCapability(deps.nfcController),
         )
         check(instances.map { it.javaClass.name } == REGISTERED_MODULES) {
             "CapabilityCatalog.REGISTERED_MODULES does not match createModules() instances"

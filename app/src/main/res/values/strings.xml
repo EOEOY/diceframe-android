@@ -6,4 +6,6 @@
     <string name="notif_title">DiceFrame Local Engine Running</string>
     <string name="notif_text_starting">Starting local DiceFrame engine…</string>
     <string name="notif_text_ready">Local server ready: %1$s</string>
+    <string name="nfc_hce_service_desc">DiceFrame NFC Tap-to-Share</string>
+    <string name="nfc_hce_aid_group_desc">DiceFrame Character Card &amp; Invite Transfer</string>
 </resources>
