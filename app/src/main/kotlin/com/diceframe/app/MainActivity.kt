@@ -44,6 +44,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.ScriptHandler
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.diceframe.app.capabilities.CapabilityCatalog
 import com.diceframe.app.capabilities.CapabilityDependencies
 import com.diceframe.app.capabilities.CoreHostActions
@@ -74,6 +77,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     private lateinit var nativeAudioRecorder: NativeAudioRecorder
     private lateinit var localCardVault: LocalCardVaultBridge
     private lateinit var bridgeHost: AndroidBridgeHost
+    private var legacyCompatScriptHandler: ScriptHandler? = null
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val dimFloatingButtonRunnable = Runnable {
@@ -110,7 +114,13 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         val callback = fileChooserCallback
         fileChooserCallback = null
         if (callback == null) return@registerForActivityResult
-        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        val data = result.data
+        val uris = if (result.resultCode == RESULT_OK && data?.clipData != null) {
+            val clip = data.clipData!!
+            Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+        } else {
+            WebChromeClient.FileChooserParams.parseResult(result.resultCode, data)
+        }
         callback.onReceiveValue(uris)
     }
 
@@ -254,6 +264,11 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     }
 
     override fun onDestroy() {
+        val pendingAudioCb = pendingNativeAudioPermCallback
+        pendingNativeAudioPermCallback = null
+        pendingAudioCb?.invoke(false)
+        runCatching { legacyCompatScriptHandler?.remove() }
+        legacyCompatScriptHandler = null
         bridgeHost.onDestroy()
         uiHandler.removeCallbacks(dimFloatingButtonRunnable)
         ServerStateBus.unsubscribe(stateListener)
@@ -268,9 +283,29 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
 
     override fun onOpenHostMenu() = showControlCenter()
 
+    override fun onRestartApp() {
+        if (hostPrefs.isRemoteMode) {
+            webView.reload()
+        } else {
+            loadedOrigin = ""
+            ServerStateBus.subscribe(stateListener)
+            DiceFrameService.restart(this)
+        }
+    }
+
     override fun onResetUiBundle() = confirmResetUiBundle()
 
-    override fun onOpenHandoffSync() = openHandoffSyncDialog()
+    override fun onOpenHandoffSync() = openUnifiedHandoffPage()
+
+    override fun onSaveBase64File(filename: String, mimeType: String, base64Data: String) {
+        NativeFileExporter.saveBase64Async(
+            activity = this,
+            executor = ioExecutor,
+            rawFilename = filename,
+            rawMimeType = mimeType,
+            base64Data = base64Data,
+        )
+    }
 
     override fun onSyncSystemBars(bgHex: String, isLight: Boolean) = applyDynamicSystemBarTheme(bgHex, isLight)
 
@@ -615,11 +650,14 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             ): Boolean {
                 fileChooserCallback?.onReceiveValue(null)
                 fileChooserCallback = filePathCallback
-                val intent = runCatching { fileChooserParams?.createIntent() }.getOrNull()
-                    ?: Intent(Intent.ACTION_GET_CONTENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "*/*"
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    // Always allow */* so OEM Android file pickers never grey out .dfhandoff.zip / .json files.
+                    type = "*/*"
+                    if (fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                     }
+                }
                 return try {
                     fileChooserLauncher.launch(intent)
                     true
@@ -652,10 +690,23 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             if (url.startsWith("http://") || url.startsWith("https://")) {
                 val filename = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                val cookies = CookieManager.getInstance().getCookie(url)
+                val host = runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault("")
+                if (host == "127.0.0.1" || host == "localhost" || host == "::1") {
+                    NativeFileExporter.downloadLocalUrlAsync(
+                        activity = this,
+                        executor = ioExecutor,
+                        url = url,
+                        userAgent = userAgent,
+                        cookies = cookies,
+                        fallbackFilename = filename,
+                        rawMimeType = mimeType,
+                    )
+                    return@setDownloadListener
+                }
                 val req = DownloadManager.Request(Uri.parse(url)).apply {
                     setMimeType(mimeType)
                     addRequestHeader("User-Agent", userAgent)
-                    val cookies = CookieManager.getInstance().getCookie(url)
                     if (!cookies.isNullOrBlank()) addRequestHeader("Cookie", cookies)
                     setTitle(filename)
                     setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
@@ -699,7 +750,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                 overlayView.visibility = View.GONE
                 webView.visibility = View.VISIBLE
                 activeLocalOrigin = OriginGuard.normalizeOrigin(snap.url).orEmpty()
-                bridgeHost.updateAllowedOrigins(
+                updateBridgeAllowedOrigins(
                     OriginGuard.buildAllowedOrigins(localOrigin = activeLocalOrigin, remoteUrl = null)
                 )
 
@@ -747,7 +798,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             pendingForceTokenOrigin = origin
             injectedTokenOrigins.remove(origin)
         }
-        bridgeHost.updateAllowedOrigins(
+        updateBridgeAllowedOrigins(
             OriginGuard.buildAllowedOrigins(localOrigin = null, remoteUrl = origin)
         )
         webView.loadUrl(clean)
@@ -966,7 +1017,8 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                 title = HostStrings.t("cc_handoff_title"),
                 subtitle = HostStrings.t("cc_handoff_sub"),
                 badge = HostStrings.t("cc_handoff_badge"),
-            ) { openHandoffSyncDialog() },
+                accent = true,
+            ) { openUnifiedHandoffPage() },
             DfSheetDialog.ActionItem(
                 title = HostStrings.t("cc_update_title"),
                 subtitle = if (hasNew && foundUpdate != null) {
@@ -1088,16 +1140,26 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     }
 
     private fun ensureNativeRecordAudioPermission(onResult: (Boolean) -> Unit) {
-        val granted = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.RECORD_AUDIO,
-        ) == PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            onResult(true)
-            return
+        runOnUiThread {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                onResult(true)
+                return@runOnUiThread
+            }
+            val previous = pendingNativeAudioPermCallback
+            pendingNativeAudioPermCallback = onResult
+            previous?.invoke(false)
+            runCatching {
+                audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }.onFailure {
+                val cb = pendingNativeAudioPermCallback
+                pendingNativeAudioPermCallback = null
+                cb?.invoke(false)
+            }
         }
-        pendingNativeAudioPermCallback = onResult
-        audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
     }
 
     private fun handleNativeIncomingFile(payload: IncomingFilePayload) {
@@ -1299,12 +1361,12 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         )
     }
 
-    private fun openHandoffSyncDialog() {
-        HandoffSyncDialog(this, ioExecutor) {
-            if (!hostPrefs.isRemoteMode) {
-                webView.reload()
-            }
-        }.show()
+    private fun openUnifiedHandoffPage() {
+        if (webView.visibility != View.VISIBLE || loadedOrigin.isBlank()) {
+            Toast.makeText(this, HostStrings.t("local_not_ready"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        webView.evaluateJavascript("window.location.hash = '#/settings?section=handoff';", null)
     }
 
     // ---- Automatic & Manual APK Updates ----
@@ -1541,6 +1603,70 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    /**
+     * Re-binds both the AndroidX `WebMessageListener` bridge and an origin-scoped
+     * legacy direct-method shim on `window.__DF_ANDROID__` so older WebUI bundles
+     * calling `window.__DF_ANDROID__.checkApkUpdate()` / `openHostMenu()` / `getHostInfo()`
+     * continue working seamlessly alongside the M1 `postMessage` protocol.
+     */
+    private fun updateBridgeAllowedOrigins(origins: Set<String>) {
+        if (::nativeAudioRecorder.isInitialized && nativeAudioRecorder.isRecording()) {
+            nativeAudioRecorder.cancel()
+        }
+        bridgeHost.updateAllowedOrigins(origins)
+        val supportsDocStart = runCatching {
+            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        }.getOrDefault(false)
+        if (!supportsDocStart) return
+
+        runOnUiThread {
+            runCatching { legacyCompatScriptHandler?.remove() }
+            legacyCompatScriptHandler = null
+            if (origins.isEmpty()) return@runOnUiThread
+            val script = buildLegacyBridgeCompatScript(bridgeHost.buildHostInfoJson().toString())
+            legacyCompatScriptHandler = runCatching {
+                WebViewCompat.addDocumentStartJavaScript(webView, script, origins)
+            }.getOrNull()
+        }
+    }
+
+    private fun buildLegacyBridgeCompatScript(hostInfoJson: String): String {
+        val infoLit = JSONObject.quote(hostInfoJson)
+        return """
+            (function(){
+              try {
+                var b = window.__DF_ANDROID__;
+                if (!b || typeof b.postMessage !== 'function') return;
+                var def = function(name, fn) {
+                  try {
+                    if (typeof b[name] !== 'function') {
+                      Object.defineProperty(b, name, { value: fn, configurable: true, writable: false });
+                    }
+                  } catch (e) {}
+                };
+                var send = function(method, params) {
+                  b.postMessage(JSON.stringify({ method: method, params: params || {} }));
+                };
+                def('getHostInfo', function() { return $infoLit; });
+                def('checkApkUpdate', function() { send('checkApkUpdate'); });
+                def('openHostMenu', function() { send('openHostMenu'); });
+                def('restartApp', function() { send('restartApp'); });
+                def('resetUiBundle', function() { send('resetUiBundle'); });
+                def('openHandoffSync', function() { send('openHandoffSync'); });
+                def('saveBase64File', function(filename, mimeType, base64Data) {
+                  send('saveBase64File', { filename: String(filename || ''), mimeType: String(mimeType || ''), base64Data: String(base64Data || '') });
+                });
+                def('syncSystemBars', function(bgHex, isLight) {
+                  send('syncSystemBars', { bgHex: String(bgHex || ''), isLight: Boolean(isLight) });
+                });
+                def('syncLocale', function(locale) {
+                  send('syncLocale', { locale: String(locale || '') });
+                });
+              } catch (e) {}
+            })();
+        """.trimIndent()
+    }
 
     companion object {
         private const val PREFS_NAME = "diceframe_android_prefs"

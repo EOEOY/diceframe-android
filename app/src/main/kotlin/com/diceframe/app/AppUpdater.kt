@@ -59,7 +59,7 @@ object AppUpdater {
                 lastError = t
             }
         }
-        return Result.failure(lastError ?: IllegalStateException("无法获取更新清单"))
+        return Result.failure(lastError ?: IllegalStateException(HostStrings.t("upd_err_manifest")))
     }
 
     fun downloadAndVerifyApk(
@@ -102,20 +102,20 @@ object AppUpdater {
                     val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                     if (release.sha256.isNotBlank() && actualSha != release.sha256) {
                         tmpFile.delete()
-                        throw SecurityException("APK SHA-256 校验失败（镜像数据可能损坏）")
+                        throw SecurityException(HostStrings.t("upd_err_sha"))
                     }
                 }
 
                 if (targetFile.exists()) targetFile.delete()
                 if (!tmpFile.renameTo(targetFile)) {
-                    throw IllegalStateException("无法写入下载后的 APK 文件")
+                    throw IllegalStateException(HostStrings.t("upd_err_write"))
                 }
                 return Result.success(targetFile)
             } catch (t: Throwable) {
                 lastError = t
             }
         }
-        return Result.failure(lastError ?: IllegalStateException("APK 下载失败"))
+        return Result.failure(lastError ?: IllegalStateException(HostStrings.t("upd_err_download")))
     }
 
     fun canRequestInstallPackages(context: Context): Boolean {

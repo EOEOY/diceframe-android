@@ -77,7 +77,9 @@ _WEBVIEW_POLYFILL_SCRIPT = (
     "if(!Array.prototype.findLastIndex){Array.prototype.findLastIndex=function(fn,t){for(var i=this.length-1;i>=0;i--){"
     "if(fn.call(t,this[i],i,this))return i;}return -1;};}"
     "function _dfSyncBars(){"
-    "try{var b=window.__DF_ANDROID__;if(!b||typeof b.postMessage!=='function')return;"
+    "try{var b=window.__DF_ANDROID__;if(!b)return;"
+    "var useMsg=typeof b.postMessage==='function';var useLegacy=typeof b.syncSystemBars==='function';"
+    "if(!useMsg&&!useLegacy)return;"
     "var cs=getComputedStyle(document.documentElement);"
     "var raw=(cs.getPropertyValue('--bg-canvas')||'').trim();"
     "if(!raw&&document.body)raw=getComputedStyle(document.body).backgroundColor||'';"
@@ -89,11 +91,16 @@ _WEBVIEW_POLYFILL_SCRIPT = (
     "var r=+m[1],g=+m[2],bl=+m[3];"
     "var hex='#'+[r,g,bl].map(function(v){return v.toString(16).padStart(2,'0');}).join('');"
     "var lum=(0.299*r+0.587*g+0.114*bl)/255;"
-    "b.postMessage(JSON.stringify({method:'syncSystemBars',params:{bgHex:hex,isLight:lum>0.55}}));}catch(e){}}"
+    "if(useMsg)b.postMessage(JSON.stringify({method:'syncSystemBars',params:{bgHex:hex,isLight:lum>0.55}}));"
+    "else b.syncSystemBars(hex,lum>0.55);}catch(e){}}"
     "function _dfSyncLocale(){"
-    "try{var b=window.__DF_ANDROID__;if(!b||typeof b.postMessage!=='function')return;"
+    "try{var b=window.__DF_ANDROID__;if(!b)return;"
+    "var useMsg=typeof b.postMessage==='function';var useLegacy=typeof b.syncLocale==='function';"
+    "if(!useMsg&&!useLegacy)return;"
     "var lang=(document.documentElement&&document.documentElement.lang)||localStorage.getItem('diceframe_locale')||localStorage.getItem('trpg_locale')||'';"
-    "if(lang)b.postMessage(JSON.stringify({method:'syncLocale',params:{locale:String(lang)}}));}catch(e){}}"
+    "if(!lang)return;"
+    "if(useMsg)b.postMessage(JSON.stringify({method:'syncLocale',params:{locale:String(lang)}}));"
+    "else b.syncLocale(String(lang));}catch(e){}}"
     "var _dfBarT=null;function _dfScheduleSync(){clearTimeout(_dfBarT);_dfBarT=setTimeout(function(){_dfSyncBars();_dfSyncLocale();},60);}"
     "if(typeof window!=='undefined'){"
     "document.addEventListener('DOMContentLoaded',function(){"
@@ -624,18 +631,45 @@ class EmbeddedDiceFrameServer:
             )
         )
 
-        async def _fetch_android_manifest(force: bool = False) -> dict[str, Any] | None:
+        async def _fetch_android_manifest(force: bool = False, channel: str = "stable") -> dict[str, Any] | None:
             repo = self._update_repo.strip()
             if not repo:
                 return None
+            want_preview = channel == "preview"
             now = time.monotonic()
-            if not force and self._cached_manifest is not None and (now - self._cached_manifest_at) < 120.0:
-                return self._cached_manifest
+            cached = self._cached_manifest
+            if (
+                not force
+                and cached is not None
+                and cached.get("_query_channel") == channel
+                and (now - self._cached_manifest_at) < 120.0
+            ):
+                return cached
             import aiohttp
 
             timeout = aiohttp.ClientTimeout(total=6)
             headers = {"User-Agent": "DiceFrame-Android/1.0"}
             async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                if want_preview:
+                    try:
+                        async with session.get(f"https://api.github.com/repos/{repo}/releases?per_page=10") as r:
+                            if r.status == 200:
+                                releases = await r.json(content_type=None)
+                                for rel in releases or []:
+                                    if not isinstance(rel, dict) or rel.get("draft"):
+                                        continue
+                                    for asset in rel.get("assets") or []:
+                                        if asset.get("name") == "android-manifest.json" and asset.get("browser_download_url"):
+                                            async with session.get(asset["browser_download_url"]) as mr:
+                                                if mr.status == 200:
+                                                    data = await mr.json(content_type=None)
+                                                    if isinstance(data, dict) and data.get("version_code"):
+                                                        data["_query_channel"] = channel
+                                                        self._cached_manifest = data
+                                                        self._cached_manifest_at = now
+                                                        return data
+                    except Exception:
+                        pass
                 for tmpl in _ANDROID_MANIFEST_MIRRORS:
                     url = tmpl.format(repo=repo)
                     try:
@@ -643,6 +677,7 @@ class EmbeddedDiceFrameServer:
                             if r.status == 200:
                                 data = await r.json(content_type=None)
                                 if isinstance(data, dict) and data.get("version_code"):
+                                    data["_query_channel"] = channel
                                     self._cached_manifest = data
                                     self._cached_manifest_at = now
                                     return data
@@ -680,7 +715,10 @@ class EmbeddedDiceFrameServer:
 
             if path == "/api/system/update/check":
                 force = request.query.get("force") in ("1", "true", "yes")
-                manifest = await _fetch_android_manifest(force=force)
+                channel = str(request.query.get("channel") or state.get("update_channel") or "stable").strip().lower()
+                if channel not in ("stable", "preview"):
+                    channel = "stable"
+                manifest = await _fetch_android_manifest(force=force, channel=channel)
                 current_label = self._android_version_name or __version__
                 latest_code = int((manifest or {}).get("version_code") or 0)
                 latest_label = str((manifest or {}).get("version_name") or current_label)
