@@ -1,5 +1,6 @@
 package com.diceframe.app
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Build
 import android.os.VibrationEffect
@@ -164,6 +165,8 @@ class HapticsManager(
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
+    // uniqueIds is exclusively populated from Composition.PRIMITIVE_* constants above.
+    @SuppressLint("WrongConstant")
     private fun buildHdEffectApi30(v: Vibrator, event: String): VibrationEffect? {
         val click = VibrationEffect.Composition.PRIMITIVE_CLICK
         val tick = VibrationEffect.Composition.PRIMITIVE_TICK
