@@ -6,6 +6,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.URI
 import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.locks.ReentrantLock
@@ -40,45 +41,88 @@ class LocalCardVaultBridge(
         get() = File(dataDir, LOCAL_TOKEN_FILENAME)
 
     fun listCards(): Result<LocalCardListResult> {
-        val localUrl = localServerUrlProvider()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
+        val localUrl = resolveValidatedLoopbackBaseUrl()
+            .getOrElse { return Result.failure(it) }
         if (localUrl != null) {
             return loopbackGetCards(localUrl).map { arr ->
                 LocalCardListResult(cards = arr, source = "local_engine")
             }
         }
         return runCatching {
-            val arr = fileLock.withLock { readCardsFromFile(cardsFile) }
+            val arr = fileLock.withLock {
+                ensureWithinDataDir(cardsFile)
+                readCardsFromFile(cardsFile)
+            }
             LocalCardListResult(cards = arr, source = "host_file")
         }
     }
 
     fun saveCard(card: JSONObject, overwriteId: String? = null): Result<JSONObject> {
+        if (!overwriteId.isNullOrBlank() && !isValidCardId(overwriteId)) {
+            return Result.failure(IllegalArgumentException("非法的角色卡标识 (overwrite_id)"))
+        }
         val clean = sanitizeCardForSave(card, overwriteId)
             ?: return Result.failure(IllegalArgumentException("角色卡缺少有效的角色名称 (character_name)"))
+        val resolvedId = clean.optString("id", "")
+        if (!isValidCardId(resolvedId)) {
+            return Result.failure(IllegalArgumentException("非法的角色卡标识 (id)"))
+        }
         val serializedBytes = clean.toString().toByteArray(Charsets.UTF_8).size
         if (serializedBytes > MAX_CARD_BYTES) {
             return Result.failure(IllegalArgumentException("单张角色卡体积超过 256 KB 上限"))
         }
 
-        val localUrl = localServerUrlProvider()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
+        val localUrl = resolveValidatedLoopbackBaseUrl()
+            .getOrElse { return Result.failure(it) }
         if (localUrl != null) {
             return loopbackSaveCard(localUrl, clean, overwriteId)
         }
         return runCatching {
-            fileLock.withLock { upsertCardInFile(cardsFile, clean, overwriteId) }
+            fileLock.withLock {
+                ensureWithinDataDir(cardsFile)
+                upsertCardInFile(cardsFile, clean, overwriteId)
+            }
         }
     }
 
     fun deleteCard(cardId: String): Result<Boolean> {
         val cleanId = cardId.trim()
         if (cleanId.isEmpty()) return Result.success(false)
+        if (!isValidCardId(cleanId)) {
+            return Result.failure(IllegalArgumentException("非法的角色卡标识 (card_id)"))
+        }
 
-        val localUrl = localServerUrlProvider()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
+        val localUrl = resolveValidatedLoopbackBaseUrl()
+            .getOrElse { return Result.failure(it) }
         if (localUrl != null) {
             return loopbackDeleteCard(localUrl, cleanId)
         }
         return runCatching {
-            fileLock.withLock { deleteCardInFile(cardsFile, cleanId) }
+            fileLock.withLock {
+                ensureWithinDataDir(cardsFile)
+                deleteCardInFile(cardsFile, cleanId)
+            }
+        }
+    }
+
+    private fun resolveValidatedLoopbackBaseUrl(): Result<String?> {
+        val raw = localServerUrlProvider()?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
+            ?: return Result.success(null)
+        return if (isLoopbackHttpUrl(raw)) {
+            Result.success(raw)
+        } else {
+            Result.failure(SecurityException("本地角色卡库仅允许访问本机回环引擎地址"))
+        }
+    }
+
+    private fun ensureWithinDataDir(target: File) {
+        val rootCanonical = dataDir.canonicalFile
+        val targetCanonical = target.canonicalFile
+        val rootPath = rootCanonical.path
+        val targetPath = targetCanonical.path
+        val inside = targetPath == rootPath || targetPath.startsWith(rootPath + File.separator)
+        if (!inside) {
+            throw SecurityException("角色卡库路径越界")
         }
     }
 
@@ -136,6 +180,25 @@ class LocalCardVaultBridge(
         const val CARDS_FILENAME = "character_cards.json"
         const val LOCAL_TOKEN_FILENAME = ".android_local_owner_token"
         const val MAX_CARD_BYTES = 256 * 1024
+        const val MAX_CARD_ID_LENGTH = 128
+
+        fun isValidCardId(raw: String): Boolean {
+            val id = raw.trim()
+            if (id.isEmpty() || id.length > MAX_CARD_ID_LENGTH) return false
+            if (id.contains("..") || id.contains('/') || id.contains('\\')) return false
+            for (ch in id) {
+                if (ch.code < 0x20 || ch.code == 0x7F) return false
+            }
+            return true
+        }
+
+        fun isLoopbackHttpUrl(rawUrl: String): Boolean {
+            val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
+            val scheme = uri.scheme?.lowercase() ?: return false
+            if (scheme != "http" && scheme != "https") return false
+            val host = uri.host?.lowercase()?.trim('[', ']') ?: return false
+            return host == "127.0.0.1" || host == "localhost" || host == "::1"
+        }
 
         /**
          * Pure file reader matching `src/webui/services/character_cards.py::_read_cards`.
@@ -219,15 +282,22 @@ class LocalCardVaultBridge(
         }
 
         private fun writeCardsAtomically(file: File, cards: JSONArray) {
-            file.parentFile?.mkdirs()
-            val tmp = File(file.parentFile, "${file.name}.tmp")
-            tmp.writeText(cards.toString(2), Charsets.UTF_8)
-            if (!tmp.renameTo(file)) {
-                // Windows / some Android FS require deleting destination before rename
-                if (file.exists()) file.delete()
+            val parent = file.parentFile ?: throw IllegalStateException("Invalid card file parent")
+            parent.mkdirs()
+            val tmp = File(parent, "${file.name}.${UUID.randomUUID().toString().replace("-", "").take(8)}.tmp")
+            try {
+                tmp.writeText(cards.toString(2), Charsets.UTF_8)
                 if (!tmp.renameTo(file)) {
-                    tmp.copyTo(file, overwrite = true)
-                    tmp.delete()
+                    // Windows / some Android FS require deleting destination before rename
+                    if (file.exists()) file.delete()
+                    if (!tmp.renameTo(file)) {
+                        tmp.copyTo(file, overwrite = true)
+                        tmp.delete()
+                    }
+                }
+            } finally {
+                if (tmp.exists()) {
+                    runCatching { tmp.delete() }
                 }
             }
         }

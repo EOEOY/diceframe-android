@@ -19,6 +19,7 @@ import android.provider.Settings
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.atomic.AtomicLong
 
 enum class NfcSessionMode(val wireValue: String) {
     IDLE("idle"),
@@ -59,6 +60,7 @@ class NfcController(
     private val onWriteCompleted: (Result<Int>) -> Unit,
     private val onHceSent: (label: String) -> Unit,
     private val onSessionError: (String) -> Unit,
+    private val onSessionEnded: (previousMode: NfcSessionMode, reason: String) -> Unit = { _, _ -> },
 ) {
     private val nfcAdapter: NfcAdapter? = runCatching { NfcAdapter.getDefaultAdapter(activity) }.getOrNull()
     private val cardEmulation: CardEmulation? = nfcAdapter?.let {
@@ -66,6 +68,7 @@ class NfcController(
     }
     private val hceComponent = ComponentName(activity, DiceFrameHceService::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val sessionGeneration = AtomicLong(0L)
 
     @Volatile
     private var activeMode: NfcSessionMode = NfcSessionMode.IDLE
@@ -76,9 +79,9 @@ class NfcController(
     @Volatile
     private var pendingWriteFallbackUri: String? = null
 
-    private val hceTimeoutRunnable = Runnable {
-        if (activeMode == NfcSessionMode.HCE_SHARE) {
-            stopSession()
+    private val sessionTimeoutRunnable = Runnable {
+        if (activeMode != NfcSessionMode.IDLE) {
+            stopSession(reason = "timeout")
         }
     }
 
@@ -106,38 +109,48 @@ class NfcController(
         }.getOrDefault(false)
     }
 
-    fun startReadSession(): Result<NfcHardwareStatus> {
+    fun startReadSession(timeoutSec: Int = DEFAULT_READ_WRITE_TIMEOUT_SEC): Result<NfcHardwareStatus> {
         val adapter = nfcAdapter ?: return Result.failure(IllegalStateException("当前设备不支持 NFC"))
         if (!isEnabled) return Result.failure(IllegalStateException("请先在系统设置中开启 NFC"))
 
-        stopSession()
+        stopSession(notify = false)
+        sessionGeneration.incrementAndGet()
         activeMode = NfcSessionMode.READ
         return runCatching {
             enableReader(adapter)
+            scheduleSessionTimeout(timeoutSec.coerceIn(10, 300) * 1000L)
             status()
         }.onFailure {
             activeMode = NfcSessionMode.IDLE
+            mainHandler.removeCallbacks(sessionTimeoutRunnable)
         }
     }
 
-    fun startWriteTagSession(envelope: NfcEnvelope, fallbackUri: String? = null): Result<NfcHardwareStatus> {
+    fun startWriteTagSession(
+        envelope: NfcEnvelope,
+        fallbackUri: String? = null,
+        timeoutSec: Int = DEFAULT_READ_WRITE_TIMEOUT_SEC,
+    ): Result<NfcHardwareStatus> {
         val adapter = nfcAdapter ?: return Result.failure(IllegalStateException("当前设备不支持 NFC"))
         if (!isEnabled) return Result.failure(IllegalStateException("请先在系统设置中开启 NFC"))
 
         // Validate size early before waiting for a tag
         runCatching { NfcProtocol.encodeCompact(envelope) }.onFailure { return Result.failure(it) }
 
-        stopSession()
+        stopSession(notify = false)
+        sessionGeneration.incrementAndGet()
         pendingWriteEnvelope = envelope
         pendingWriteFallbackUri = fallbackUri?.trim()?.takeIf { it.isNotEmpty() }
         activeMode = NfcSessionMode.WRITE_TAG
         return runCatching {
             enableReader(adapter)
+            scheduleSessionTimeout(timeoutSec.coerceIn(10, 300) * 1000L)
             status()
         }.onFailure {
             pendingWriteEnvelope = null
             pendingWriteFallbackUri = null
             activeMode = NfcSessionMode.IDLE
+            mainHandler.removeCallbacks(sessionTimeoutRunnable)
         }
     }
 
@@ -157,24 +170,26 @@ class NfcController(
             )
         }.getOrElse { return Result.failure(it) }
 
-        stopSession()
+        stopSession(notify = false)
+        val generation = sessionGeneration.incrementAndGet()
         activeMode = NfcSessionMode.HCE_SHARE
         DiceFrameHceService.setSession(session) { sentLabel ->
             mainHandler.post {
+                if (sessionGeneration.get() != generation || activeMode != NfcSessionMode.HCE_SHARE) return@post
                 haptics.playEvent("check-pass")
                 onHceSent(sentLabel)
             }
         }
         runCatching { cardEmulation?.setPreferredService(activity, hceComponent) }
-        mainHandler.removeCallbacks(hceTimeoutRunnable)
-        mainHandler.postDelayed(hceTimeoutRunnable, (session.expiresAtMs - System.currentTimeMillis()).coerceAtLeast(1000L))
+        scheduleSessionTimeout((session.expiresAtMs - System.currentTimeMillis()).coerceAtLeast(1000L))
         return Result.success(status())
     }
 
-    fun stopSession() {
-        mainHandler.removeCallbacks(hceTimeoutRunnable)
+    fun stopSession(reason: String = "stopped", notify: Boolean = true) {
+        mainHandler.removeCallbacks(sessionTimeoutRunnable)
         val prev = activeMode
         activeMode = NfcSessionMode.IDLE
+        sessionGeneration.incrementAndGet()
         pendingWriteEnvelope = null
         pendingWriteFallbackUri = null
 
@@ -185,16 +200,42 @@ class NfcController(
             DiceFrameHceService.clearSession()
             runCatching { cardEmulation?.unsetPreferredService(activity) }
         }
+        if (notify && prev != NfcSessionMode.IDLE) {
+            onSessionEnded(prev, reason)
+        }
+    }
+
+    fun onResume() {
+        // Ensure no stale HCE session or preferred service remains when returning to foreground idle.
+        if (activeMode == NfcSessionMode.IDLE) {
+            if (!DiceFrameHceService.hasActiveSession()) {
+                DiceFrameHceService.clearSession()
+            } else {
+                DiceFrameHceService.clearSession()
+                runCatching { cardEmulation?.unsetPreferredService(activity) }
+            }
+        }
     }
 
     fun onPause() {
         if (activeMode != NfcSessionMode.IDLE) {
-            stopSession()
+            stopSession(reason = "activity_paused")
+        } else {
+            // Defensive cleanup in case HCE preferred service was left attached.
+            DiceFrameHceService.clearSession()
+            runCatching { cardEmulation?.unsetPreferredService(activity) }
         }
     }
 
     fun onDestroy() {
-        stopSession()
+        stopSession(reason = "destroyed", notify = false)
+        DiceFrameHceService.clearSession()
+        runCatching { cardEmulation?.unsetPreferredService(activity) }
+    }
+
+    private fun scheduleSessionTimeout(delayMs: Long) {
+        mainHandler.removeCallbacks(sessionTimeoutRunnable)
+        mainHandler.postDelayed(sessionTimeoutRunnable, delayMs)
     }
 
     private fun enableReader(adapter: NfcAdapter) {
@@ -211,26 +252,28 @@ class NfcController(
 
     private fun onTagDiscovered(tag: Tag) {
         val mode = activeMode
+        val generation = sessionGeneration.get()
         if (mode == NfcSessionMode.IDLE) return
 
         ioExecutor.execute {
             when (mode) {
-                NfcSessionMode.READ -> handleTagRead(tag)
-                NfcSessionMode.WRITE_TAG -> handleTagWrite(tag)
+                NfcSessionMode.READ -> handleTagRead(tag, generation)
+                NfcSessionMode.WRITE_TAG -> handleTagWrite(tag, generation)
                 else -> {}
             }
         }
     }
 
-    private fun handleTagRead(tag: Tag) {
+    private fun handleTagRead(tag: Tag, generation: Long) {
         // 1. Try peer DiceFrame HCE phone via IsoDep first
         val isoDep = IsoDep.get(tag)
         if (isoDep != null) {
             val hceEnvelope = readFromPeerHce(isoDep)
             if (hceEnvelope != null) {
                 mainHandler.post {
+                    if (sessionGeneration.get() != generation || activeMode != NfcSessionMode.READ) return@post
                     haptics.playEvent("reward")
-                    stopSession()
+                    stopSession(notify = false)
                     onPayloadReceived(hceEnvelope, "hce_peer")
                 }
                 return
@@ -243,8 +286,9 @@ class NfcController(
             val tagEnvelope = readFromNdefTag(ndef)
             if (tagEnvelope != null) {
                 mainHandler.post {
+                    if (sessionGeneration.get() != generation || activeMode != NfcSessionMode.READ) return@post
                     haptics.playEvent("reward")
-                    stopSession()
+                    stopSession(notify = false)
                     onPayloadReceived(tagEnvelope, "ndef_tag")
                 }
                 return
@@ -252,6 +296,7 @@ class NfcController(
         }
 
         mainHandler.post {
+            if (sessionGeneration.get() != generation || activeMode != NfcSessionMode.READ) return@post
             haptics.playEvent("check-fail")
             onSessionError("未在该 NFC 卡片或设备上识别到 DiceFrame 数据")
         }
@@ -320,7 +365,7 @@ class NfcController(
         }
     }.getOrNull()
 
-    private fun handleTagWrite(tag: Tag) {
+    private fun handleTagWrite(tag: Tag, generation: Long) {
         val envelope = pendingWriteEnvelope ?: return
         val fallbackUri = pendingWriteFallbackUri
 
@@ -366,13 +411,18 @@ class NfcController(
         }
 
         mainHandler.post {
+            if (sessionGeneration.get() != generation || activeMode != NfcSessionMode.WRITE_TAG) return@post
             result.onSuccess {
                 haptics.playEvent("check-pass")
-                stopSession()
+                stopSession(notify = false)
             }.onFailure {
                 haptics.playEvent("check-fail")
             }
             onWriteCompleted(result)
         }
+    }
+
+    companion object {
+        const val DEFAULT_READ_WRITE_TIMEOUT_SEC = 120
     }
 }

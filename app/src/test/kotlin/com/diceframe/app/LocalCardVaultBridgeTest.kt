@@ -86,4 +86,35 @@ class LocalCardVaultBridgeTest {
         val bridge = LocalCardVaultBridge(dataDir = dataDir, localServerUrlProvider = { null })
         assertTrue(bridge.saveCard(JSONObject().put("class", "战士")).isFailure)
     }
+
+    @Test
+    fun rejectsTraversalCardIdsAndNonLoopbackEngineUrls() {
+        val dataDir = tempFolder.newFolder("boundary_data")
+        val bridge = LocalCardVaultBridge(dataDir = dataDir, localServerUrlProvider = { null })
+
+        assertTrue(
+            bridge.saveCard(
+                JSONObject().put("character_name", "越界测试"),
+                overwriteId = "../escape",
+            ).isFailure
+        )
+        assertTrue(
+            bridge.saveCard(
+                JSONObject().put("character_name", "斜杠测试").put("id", "bad/id"),
+            ).isFailure
+        )
+        assertTrue(bridge.deleteCard("../secret").isFailure)
+        assertFalse(LocalCardVaultBridge.isValidCardId("a\\b"))
+        assertTrue(LocalCardVaultBridge.isValidCardId("card_abc-123"))
+
+        val untrustedBridge = LocalCardVaultBridge(
+            dataDir = dataDir,
+            localServerUrlProvider = { "https://evil.example.com" },
+        )
+        assertTrue(untrustedBridge.listCards().isFailure)
+        assertTrue(untrustedBridge.deleteCard("card_1").isFailure)
+        assertTrue(LocalCardVaultBridge.isLoopbackHttpUrl("http://127.0.0.1:18765"))
+        assertTrue(LocalCardVaultBridge.isLoopbackHttpUrl("http://localhost:18765"))
+        assertFalse(LocalCardVaultBridge.isLoopbackHttpUrl("http://192.168.1.2:18765"))
+    }
 }

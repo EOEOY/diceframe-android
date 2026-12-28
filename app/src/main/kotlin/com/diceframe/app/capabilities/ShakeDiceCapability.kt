@@ -9,6 +9,8 @@ import com.diceframe.app.ShakeDiceDetector
 import com.diceframe.app.ShakeSensitivity
 import com.diceframe.app.ShakeSignal
 import org.json.JSONObject
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Pluggable shake-to-roll dice capability coupled with HD haptics feedback.
@@ -23,6 +25,7 @@ class ShakeDiceCapability(
 ) : NativeCapabilityModule {
 
     private var moduleHost: NativeModuleHost? = null
+    private val commitSeq = AtomicLong(0L)
 
     @Volatile
     private var foreground = true
@@ -51,6 +54,8 @@ class ShakeDiceCapability(
         foreground = true
         if (prefs.shakeDiceEnabled) {
             detector.onResume()
+        } else {
+            detector.setArmed(false, false)
         }
     }
 
@@ -77,13 +82,11 @@ class ShakeDiceCapability(
             }
             is ShakeSignal.Commit -> {
                 haptics.playEvent("dice")
-                moduleHost?.dispatchEvent(
-                    "shake_commit",
-                    JSONObject().apply {
-                        put("peak_accel", signal.peakAccel.toDouble())
-                        put("duration_ms", signal.durationMs)
-                    },
+                val payload = buildCommitPayload(
+                    signal = signal,
+                    seq = commitSeq.incrementAndGet(),
                 )
+                moduleHost?.dispatchEvent("shake_commit", payload)
             }
         }
     }
@@ -123,5 +126,23 @@ class ShakeDiceCapability(
         put("armed", detector.isArmed)
         put("listening", detector.isListening)
         put("sensitivity", detector.sensitivity.wireValue)
+    }
+
+    companion object {
+        fun buildCommitPayload(
+            signal: ShakeSignal.Commit,
+            seq: Long,
+            timestampMs: Long = System.currentTimeMillis(),
+            randomHex: String = UUID.randomUUID().toString().replace("-", "").take(12),
+        ): JSONObject {
+            val eventId = "shake_${seq}_$randomHex"
+            return JSONObject().apply {
+                put("event_id", eventId)
+                put("nonce", eventId)
+                put("timestamp_ms", timestampMs)
+                put("peak_accel", signal.peakAccel.toDouble())
+                put("duration_ms", signal.durationMs)
+            }
+        }
     }
 }

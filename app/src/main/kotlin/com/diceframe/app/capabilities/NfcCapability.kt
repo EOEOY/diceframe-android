@@ -5,6 +5,7 @@ import com.diceframe.app.NativeCapabilityModule
 import com.diceframe.app.NativeModuleHost
 import com.diceframe.app.NfcController
 import com.diceframe.app.NfcEnvelope
+import com.diceframe.app.NfcSessionMode
 import org.json.JSONObject
 
 /**
@@ -48,6 +49,10 @@ class NfcCapability(
         moduleHost = host
     }
 
+    override fun onResume() {
+        controller.onResume()
+    }
+
     override fun onPause() {
         controller.onPause()
     }
@@ -86,12 +91,23 @@ class NfcCapability(
         )
     }
 
+    fun emitSessionEnded(previousMode: NfcSessionMode, reason: String) {
+        moduleHost?.dispatchEvent(
+            "nfc_session_ended",
+            JSONObject().apply {
+                put("previous_mode", previousMode.wireValue)
+                put("reason", reason)
+            },
+        )
+    }
+
     override fun handle(method: String, params: JSONObject, responder: BridgeResponder) {
         when (method) {
             "getNfcStatus" -> responder.ok(controller.status().toJson())
             "nfcStartRead" -> {
+                val timeoutSec = params.optInt("timeout_sec", NfcController.DEFAULT_READ_WRITE_TIMEOUT_SEC)
                 runOnUi {
-                    controller.startReadSession()
+                    controller.startReadSession(timeoutSec)
                         .onSuccess { responder.ok(it.toJson()) }
                         .onFailure { responder.error(it.message ?: "无法开启 NFC 读取") }
                 }
@@ -100,12 +116,13 @@ class NfcCapability(
                 val type = params.optString("type", "card").trim().ifEmpty { "card" }
                 val payload = params.optString("payload", "")
                 val fallbackUri = params.optString("fallback_uri", "").takeIf { it.isNotBlank() }
+                val timeoutSec = params.optInt("timeout_sec", NfcController.DEFAULT_READ_WRITE_TIMEOUT_SEC)
                 if (payload.isEmpty()) {
                     responder.error("缺少 NFC 写入载荷 (payload)")
                     return
                 }
                 runOnUi {
-                    controller.startWriteTagSession(NfcEnvelope(type, payload), fallbackUri)
+                    controller.startWriteTagSession(NfcEnvelope(type, payload), fallbackUri, timeoutSec)
                         .onSuccess { responder.ok(it.toJson()) }
                         .onFailure { responder.error(it.message ?: "无法进入 NFC 写卡模式") }
                 }

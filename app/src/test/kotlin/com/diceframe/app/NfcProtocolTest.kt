@@ -74,4 +74,29 @@ class NfcProtocolTest {
         assertTrue(nullRes.response.contentEquals(NfcProtocol.SW_NOT_FOUND))
         assertNull(NfcProtocol.parseSelectHeader(nullRes.response))
     }
+
+    @Test
+    fun hceServiceClearsExpiredAndExplicitlyStoppedSessions() {
+        DiceFrameHceService.clearSession()
+        assertFalse(DiceFrameHceService.hasActiveSession())
+
+        val active = NfcProtocol.createHceSession(
+            NfcEnvelope("text", "active"),
+            ttlMs = 60_000L,
+            nowMs = System.currentTimeMillis(),
+        )
+        DiceFrameHceService.setSession(active)
+        assertTrue(DiceFrameHceService.hasActiveSession())
+
+        DiceFrameHceService.clearSession()
+        assertFalse(DiceFrameHceService.hasActiveSession())
+
+        val expired = NfcProtocol.createHceSession(
+            NfcEnvelope("text", "expired"),
+            ttlMs = 1_000L,
+            nowMs = System.currentTimeMillis() - 10_000L,
+        )
+        DiceFrameHceService.setSession(expired)
+        assertFalse(DiceFrameHceService.hasActiveSession())
+    }
 }

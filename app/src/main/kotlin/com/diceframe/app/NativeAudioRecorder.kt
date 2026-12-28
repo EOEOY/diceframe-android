@@ -5,10 +5,13 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.util.Base64
 import org.json.JSONObject
 import java.io.File
+import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 
 data class AudioCaptureResult(
@@ -25,6 +28,44 @@ data class AudioCaptureResult(
     }
 }
 
+internal interface AudioRecordingSession {
+    val maxAmplitude: Int
+    fun stop()
+    fun reset()
+    fun release()
+}
+
+internal fun interface AudioSessionFactory {
+    fun createAndStart(outputFile: File): AudioRecordingSession
+}
+
+internal interface AudioMeterScheduler {
+    fun postDelayed(runnable: Runnable, delayMs: Long)
+    fun removeCallbacks(runnable: Runnable)
+}
+
+private class AndroidMediaRecorderSession(
+    private val delegate: MediaRecorder,
+) : AudioRecordingSession {
+    override val maxAmplitude: Int
+        get() = delegate.maxAmplitude
+
+    override fun stop() = delegate.stop()
+    override fun reset() = delegate.reset()
+    override fun release() = delegate.release()
+}
+
+private class MainHandlerMeterScheduler : AudioMeterScheduler {
+    private val handler = Handler(Looper.getMainLooper())
+    override fun postDelayed(runnable: Runnable, delayMs: Long) {
+        handler.postDelayed(runnable, delayMs)
+    }
+
+    override fun removeCallbacks(runnable: Runnable) {
+        handler.removeCallbacks(runnable)
+    }
+}
+
 /**
  * Foreground Activity-bound AAC/M4A voice recorder that bypasses WebView's
  * HTTPS-only `getUserMedia` restriction on LAN HTTP DiceFrame servers.
@@ -32,18 +73,39 @@ data class AudioCaptureResult(
  * Lifecycle & safety guarantees:
  * - Never runs in a background service (compliant with Android 14+ mic restrictions).
  * - Hard duration cap (`5..120s`) + payload size cap (`4 MiB`).
- * - Immediately deletes temporary audio files after encoding or cancellation.
+ * - Each recording session owns its own unique output file (`voice_<seq>_<uuid>.m4a`);
+ *   starting a new session never wipes files still being read by a previous `stop()`
+ *   background task, and each session cleans up only its own file on completion/cancel.
  */
-class NativeAudioRecorder(
-    private val context: Context,
-    private val ioExecutor: ExecutorService,
+class NativeAudioRecorder internal constructor(
+    private val cacheDir: File,
+    private val ioExecutor: Executor,
     private val onLevelUpdate: (level: Double, elapsedMs: Long) -> Unit,
     private val onAutoStopped: (Result<AudioCaptureResult>) -> Unit,
+    private val sessionFactory: AudioSessionFactory,
+    private val meterScheduler: AudioMeterScheduler,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val lock = Any()
 
-    private var recorder: MediaRecorder? = null
+    constructor(
+        context: Context,
+        ioExecutor: ExecutorService,
+        onLevelUpdate: (level: Double, elapsedMs: Long) -> Unit,
+        onAutoStopped: (Result<AudioCaptureResult>) -> Unit,
+    ) : this(
+        cacheDir = context.cacheDir,
+        ioExecutor = ioExecutor,
+        onLevelUpdate = onLevelUpdate,
+        onAutoStopped = onAutoStopped,
+        sessionFactory = AudioSessionFactory { outputFile -> createAndroidRecorderSession(context, outputFile) },
+        meterScheduler = MainHandlerMeterScheduler(),
+    )
+
+    private val lock = Any()
+    private val sessionSeq = AtomicLong(0L)
+    private val inFlightFiles = LinkedHashSet<File>()
+
+    private var activeSession: AudioRecordingSession? = null
     private var outputFile: File? = null
     private var startedAtMs: Long = 0L
     private var maxDurationMs: Long = DEFAULT_MAX_DURATION_MS
@@ -55,9 +117,9 @@ class NativeAudioRecorder(
             val elapsed: Long
             val exceeded: Boolean
             synchronized(lock) {
-                if (!recording || recorder == null) return
-                amp = runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0)
-                elapsed = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+                if (!recording || activeSession == null) return
+                amp = runCatching { activeSession?.maxAmplitude ?: 0 }.getOrDefault(0)
+                elapsed = (clockMs() - startedAtMs).coerceAtLeast(0L)
                 exceeded = elapsed >= maxDurationMs
             }
             val normalized = min(1.0, amp / 32767.0)
@@ -65,7 +127,7 @@ class NativeAudioRecorder(
             if (exceeded) {
                 stop { result -> onAutoStopped(result) }
             } else {
-                mainHandler.postDelayed(this, METER_INTERVAL_MS)
+                meterScheduler.postDelayed(this, METER_INTERVAL_MS)
             }
         }
     }
@@ -73,7 +135,7 @@ class NativeAudioRecorder(
     fun isRecording(): Boolean = synchronized(lock) { recording }
 
     fun stateJson(): JSONObject = synchronized(lock) {
-        val elapsed = if (recording) (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L) else 0L
+        val elapsed = if (recording) (clockMs() - startedAtMs).coerceAtLeast(0L) else 0L
         JSONObject().apply {
             put("recording", recording)
             put("elapsed_ms", elapsed)
@@ -87,66 +149,57 @@ class NativeAudioRecorder(
                 return Result.failure(IllegalStateException("录音已在进行中"))
             }
             val clampedSec = maxDurationSec.coerceIn(MIN_DURATION_SEC, MAX_DURATION_SEC)
-            val audioDir = File(context.cacheDir, "audio_capture").apply { mkdirs() }
-            audioDir.listFiles()?.forEach { it.delete() }
-            val file = File(audioDir, "voice_${System.currentTimeMillis()}.m4a")
+            val audioDir = File(cacheDir, AUDIO_CACHE_SUBDIR).apply { mkdirs() }
+            val seq = sessionSeq.incrementAndGet()
+            val nonce = UUID.randomUUID().toString().replace("-", "").take(12)
+            val file = File(audioDir, "voice_${seq}_${nonce}.m4a")
+            inFlightFiles.add(file)
 
-            val rec = createMediaRecorder()
             try {
-                rec.setAudioSource(MediaRecorder.AudioSource.MIC)
-                rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                rec.setAudioSamplingRate(16_000)
-                rec.setAudioChannels(1)
-                rec.setAudioEncodingBitRate(32_000)
-                rec.setOutputFile(file.absolutePath)
-                rec.prepare()
-                rec.start()
-
-                recorder = rec
+                val session = sessionFactory.createAndStart(file)
+                activeSession = session
                 outputFile = file
-                startedAtMs = System.currentTimeMillis()
+                startedAtMs = clockMs()
                 maxDurationMs = clampedSec * 1000L
                 recording = true
             } catch (t: Throwable) {
-                runCatching { rec.reset() }
-                runCatching { rec.release() }
-                file.delete()
-                recorder = null
+                inFlightFiles.remove(file)
+                runCatching { file.delete() }
+                activeSession = null
                 outputFile = null
                 recording = false
                 return Result.failure(t)
             }
         }
 
-        mainHandler.removeCallbacks(meterRunnable)
-        mainHandler.postDelayed(meterRunnable, METER_INTERVAL_MS)
+        meterScheduler.removeCallbacks(meterRunnable)
+        meterScheduler.postDelayed(meterRunnable, METER_INTERVAL_MS)
         return Result.success(stateJson())
     }
 
     fun stop(onComplete: (Result<AudioCaptureResult>) -> Unit) {
-        val rec: MediaRecorder?
+        val session: AudioRecordingSession?
         val file: File?
         val elapsedMs: Long
         synchronized(lock) {
-            if (!recording || recorder == null) {
+            if (!recording || activeSession == null) {
                 onComplete(Result.failure(IllegalStateException("当前没有进行中的录音")))
                 return
             }
             recording = false
-            rec = recorder
+            session = activeSession
             file = outputFile
-            elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
-            recorder = null
+            elapsedMs = (clockMs() - startedAtMs).coerceAtLeast(0L)
+            activeSession = null
             outputFile = null
         }
-        mainHandler.removeCallbacks(meterRunnable)
+        meterScheduler.removeCallbacks(meterRunnable)
 
         ioExecutor.execute {
             val result = try {
-                runCatching { rec?.stop() }
-                runCatching { rec?.reset() }
-                runCatching { rec?.release() }
+                runCatching { session?.stop() }
+                runCatching { session?.reset() }
+                runCatching { session?.release() }
 
                 val f = file ?: throw IllegalStateException("录音文件缺失")
                 if (!f.isFile || f.length() <= 0L) {
@@ -156,7 +209,7 @@ class NativeAudioRecorder(
                     throw IllegalStateException("录音体积超过 ${MAX_AUDIO_BYTES / (1024 * 1024)} MB 上限")
                 }
                 val bytes = f.readBytes()
-                val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                val encoded = Base64.getEncoder().encodeToString(bytes)
                 Result.success(
                     AudioCaptureResult(
                         mimeType = "audio/mp4",
@@ -168,45 +221,72 @@ class NativeAudioRecorder(
             } catch (t: Throwable) {
                 Result.failure(t)
             } finally {
-                runCatching { file?.delete() }
+                if (file != null) {
+                    runCatching { file.delete() }
+                    synchronized(lock) {
+                        inFlightFiles.remove(file)
+                    }
+                }
             }
             onComplete(result)
         }
     }
 
     fun cancel(): Boolean {
-        val rec: MediaRecorder?
+        val session: AudioRecordingSession?
         val file: File?
         synchronized(lock) {
-            if (!recording && recorder == null) return false
+            if (!recording && activeSession == null) return false
             recording = false
-            rec = recorder
+            session = activeSession
             file = outputFile
-            recorder = null
+            activeSession = null
             outputFile = null
         }
-        mainHandler.removeCallbacks(meterRunnable)
-        runCatching { rec?.stop() }
-        runCatching { rec?.reset() }
-        runCatching { rec?.release() }
-        runCatching { file?.delete() }
+        meterScheduler.removeCallbacks(meterRunnable)
+        runCatching { session?.stop() }
+        runCatching { session?.reset() }
+        runCatching { session?.release() }
+        if (file != null) {
+            runCatching { file.delete() }
+            synchronized(lock) {
+                inFlightFiles.remove(file)
+            }
+        }
         return true
     }
 
-    @Suppress("DEPRECATION")
-    private fun createMediaRecorder(): MediaRecorder {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            MediaRecorder(context)
-        } else {
-            MediaRecorder()
-        }
-    }
-
     companion object {
+        const val AUDIO_CACHE_SUBDIR = "audio_capture"
         const val MIN_DURATION_SEC = 5
         const val MAX_DURATION_SEC = 120
         const val DEFAULT_MAX_DURATION_MS = 60_000L
         const val METER_INTERVAL_MS = 120L
         const val MAX_AUDIO_BYTES = 4 * 1024 * 1024
+
+        @Suppress("DEPRECATION")
+        private fun createAndroidRecorderSession(context: Context, outputFile: File): AudioRecordingSession {
+            val rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(context)
+            } else {
+                MediaRecorder()
+            }
+            try {
+                rec.setAudioSource(MediaRecorder.AudioSource.MIC)
+                rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                rec.setAudioSamplingRate(16_000)
+                rec.setAudioChannels(1)
+                rec.setAudioEncodingBitRate(32_000)
+                rec.setOutputFile(outputFile.absolutePath)
+                rec.prepare()
+                rec.start()
+                return AndroidMediaRecorderSession(rec)
+            } catch (t: Throwable) {
+                runCatching { rec.reset() }
+                runCatching { rec.release() }
+                throw t
+            }
+        }
     }
 }
