@@ -1,4 +1,4 @@
-package io.github.eoeoy.diceframe
+package com.diceframe.app
 
 import android.app.Application
 import com.chaquo.python.Python

@@ -1,4 +1,4 @@
-package io.github.eoeoy.diceframe
+package com.diceframe.app
 
 import android.content.Context
 import java.io.BufferedInputStream
@@ -24,7 +24,7 @@ object AssetExtractor {
             }
         }
 
-        onProgress("正在首次解压 DiceFrame 资源包（模板与前端）…")
+        onProgress("正在解压 DiceFrame 核心与前端资源…")
         val stagingDir = File(context.filesDir, "app_root_staging")
         if (stagingDir.exists()) {
             stagingDir.deleteRecursively()
@@ -56,7 +56,7 @@ object AssetExtractor {
                             }
                         }
                         extractedCount++
-                        if (extractedCount % 300 == 0) {
+                        if (extractedCount % 400 == 0) {
                             onProgress("正在解压资源文件（已处理 $extractedCount 项）…")
                         }
                     }

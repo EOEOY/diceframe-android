@@ -1,4 +1,4 @@
-package io.github.eoeoy.diceframe
+package com.diceframe.app
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -18,6 +18,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -42,6 +43,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Executors
 import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
@@ -60,9 +64,13 @@ class MainActivity : AppCompatActivity() {
 
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermission: PermissionRequest? = null
+    private var pendingInstallApk: File? = null
     private var loadedOrigin: String = ""
 
     private val prefs by lazy { getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "diceframe-ui-io").apply { isDaemon = true }
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -86,7 +94,7 @@ class MainActivity : AppCompatActivity() {
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* optional: foreground service works even if user declines notification */ }
+    ) { /* optional */ }
 
     private val stateListener: (ServerSnapshot) -> Unit = { snap ->
         if (!isRemoteMode()) {
@@ -117,8 +125,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        val pendingApk = pendingInstallApk
+        if (pendingApk != null && pendingApk.isFile && AppUpdater.canRequestInstallPackages(this)) {
+            pendingInstallApk = null
+            AppUpdater.launchApkInstaller(this, pendingApk)
+        }
+    }
+
     override fun onDestroy() {
         ServerStateBus.unsubscribe(stateListener)
+        ioExecutor.shutdownNow()
         webView.destroy()
         super.onDestroy()
     }
@@ -300,7 +318,7 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureWebView() {
-        WebView.setWebContentsDebuggingEnabled(true)
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
@@ -314,6 +332,9 @@ class MainActivity : AppCompatActivity() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
+        // Stable JSBridge contract for future frontend-v3 direct integration (window.__DF_ANDROID__)
+        webView.addJavascriptInterface(AndroidHostBridge(), "__DF_ANDROID__")
+
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val uri = request?.url ?: return false
@@ -323,7 +344,6 @@ class MainActivity : AppCompatActivity() {
                 if (isSameHost || uri.scheme == "blob" || uri.scheme == "data") {
                     return false
                 }
-                // External links (docs, GitHub, etc.) open in the system browser
                 runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
                 return true
             }
@@ -453,10 +473,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showHostOptionsDialog() {
-        val modeLabel = if (isRemoteMode()) "当前：远程模式 (${getRemoteUrl()})" else "当前：本机全量引擎 (${ServerStateBus.current.url.ifBlank { "启动中" }})"
+        val modeLabel = if (isRemoteMode()) {
+            "远程模式 (${getRemoteUrl()})"
+        } else {
+            "本机全量引擎 v${BuildConfig.VERSION_NAME}"
+        }
         val items = arrayOf(
+            "检查 App 更新（覆盖升级）",
             "切换到本机全量引擎",
             "连接到远程 DiceFrame 服务器…",
+            "重置回内置前端（清除热更与缓存）",
             "重新加载当前页面",
             "重启本机引擎",
             "查看 Python 引擎日志",
@@ -465,23 +491,141 @@ class MainActivity : AppCompatActivity() {
             .setTitle(modeLabel)
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> {
+                    0 -> checkForApkUpdate()
+                    1 -> {
                         prefs.edit().putBoolean(KEY_REMOTE_MODE, false).apply()
                         loadedOrigin = ""
                         ServerStateBus.subscribe(stateListener)
                         DiceFrameService.start(this)
                     }
-                    1 -> promptRemoteUrlDialog()
-                    2 -> webView.reload()
-                    3 -> {
+                    2 -> promptRemoteUrlDialog()
+                    3 -> confirmResetUiBundle()
+                    4 -> webView.reload()
+                    5 -> {
                         prefs.edit().putBoolean(KEY_REMOTE_MODE, false).apply()
                         loadedOrigin = ""
                         ServerStateBus.subscribe(stateListener)
                         DiceFrameService.restart(this)
                     }
-                    4 -> showPythonLogsDialog()
+                    6 -> showPythonLogsDialog()
                 }
             }
+            .show()
+    }
+
+    private fun checkForApkUpdate() {
+        val checkingDialog = AlertDialog.Builder(this)
+            .setTitle("检查 App 更新")
+            .setMessage("正在连接更新通道（${BuildConfig.UPDATE_REPO}）…")
+            .setCancelable(false)
+            .show()
+
+        ioExecutor.execute {
+            val result = AppUpdater.checkLatestRelease()
+            runOnUiThread {
+                checkingDialog.dismiss()
+                result.onFailure { err ->
+                    AlertDialog.Builder(this)
+                        .setTitle("检查更新失败")
+                        .setMessage("当前版本：${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})\n\n原因：${err.message}")
+                        .setPositiveButton("确定", null)
+                        .show()
+                }.onSuccess { rel ->
+                    if (rel.versionCode <= BuildConfig.VERSION_CODE) {
+                        AlertDialog.Builder(this)
+                            .setTitle("已是最新版本")
+                            .setMessage("当前版本：${BuildConfig.VERSION_NAME}\n最新线上版本：${rel.versionName}")
+                            .setPositiveButton("确定", null)
+                            .show()
+                    } else {
+                        val sizeMb = if (rel.sizeBytes > 0) String.format("%.1f MB", rel.sizeBytes / 1048576.0) else "未知大小"
+                        val msg = buildString {
+                            append("当前版本：${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})\n")
+                            append("发现新版：${rel.versionName} (code ${rel.versionCode})\n")
+                            if (rel.coreVersion.isNotBlank()) append("内置核心：v${rel.coreVersion}\n")
+                            append("包体大小：$sizeMb\n")
+                            if (rel.notes.isNotBlank()) append("\n更新说明：\n${rel.notes}")
+                            append("\n\n支持直接覆盖升级，本地存档与配置将完整保留。")
+                        }
+                        AlertDialog.Builder(this)
+                            .setTitle("发现新版本")
+                            .setMessage(msg)
+                            .setPositiveButton("下载并安装") { _, _ -> downloadAndInstallApk(rel) }
+                            .setNegativeButton("暂不更新", null)
+                            .show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun downloadAndInstallApk(release: AndroidReleaseInfo) {
+        val progressText = TextView(this).apply {
+            text = "正在连接镜像下载…"
+            setPadding(dp(24), dp(16), dp(24), dp(8))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("下载 ${release.versionName}")
+            .setView(progressText)
+            .setCancelable(false)
+            .show()
+
+        ioExecutor.execute {
+            val result = AppUpdater.downloadAndVerifyApk(this, release) { done, total ->
+                val text = if (total > 0) {
+                    val pct = (done * 100 / total).coerceIn(0, 100)
+                    String.format("已下载 %.1f / %.1f MB (%d%%)", done / 1048576.0, total / 1048576.0, pct)
+                } else {
+                    String.format("已下载 %.1f MB…", done / 1048576.0)
+                }
+                runOnUiThread { progressText.text = text }
+            }
+            runOnUiThread {
+                dialog.dismiss()
+                result.onFailure { err ->
+                    AlertDialog.Builder(this)
+                        .setTitle("下载失败")
+                        .setMessage(err.message ?: "未知错误")
+                        .setPositiveButton("在浏览器打开下载页") { _, _ ->
+                            runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(release.releasePageUrl))) }
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                }.onSuccess { apkFile ->
+                    if (!AppUpdater.canRequestInstallPackages(this)) {
+                        pendingInstallApk = apkFile
+                        AlertDialog.Builder(this)
+                            .setTitle("需要允许安装应用")
+                            .setMessage("校验通过！请在系统设置中允许 DiceFrame 安装更新包，返回后将自动继续覆盖升级。")
+                            .setPositiveButton("去开启") { _, _ ->
+                                AppUpdater.openInstallPermissionSettings(this)
+                            }
+                            .setNegativeButton("取消") { _, _ -> pendingInstallApk = null }
+                            .show()
+                    } else {
+                        AppUpdater.launchApkInstaller(this, apkFile)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun confirmResetUiBundle() {
+        AlertDialog.Builder(this)
+            .setTitle("重置回内置前端")
+            .setMessage("将清除外部下载的前端热更新包指向与 WebView 缓存，恢复到随 APK 内置的界面（不影响任何游戏存档与配置）。")
+            .setPositiveButton("立即重置") { _, _ ->
+                DiceFrameService.resetUiBundle(this)
+                webView.clearCache(true)
+                loadedOrigin = ""
+                if (isRemoteMode()) {
+                    webView.reload()
+                } else {
+                    DiceFrameService.restart(this)
+                }
+                Toast.makeText(this, "已重置回内置前端，正在重载…", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消", null)
             .show()
     }
 
@@ -547,6 +691,37 @@ class MainActivity : AppCompatActivity() {
     private fun getRemoteUrl(): String = prefs.getString(KEY_REMOTE_URL, "") ?: ""
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private inner class AndroidHostBridge {
+        @JavascriptInterface
+        fun getHostInfo(): String {
+            return JSONObject().apply {
+                put("platform", "android")
+                put("platform_channel", "android-apk")
+                put("application_id", BuildConfig.APPLICATION_ID)
+                put("version_code", BuildConfig.VERSION_CODE)
+                put("version_name", BuildConfig.VERSION_NAME)
+                put("core_version", BuildConfig.CORE_VERSION)
+                put("update_repo", BuildConfig.UPDATE_REPO)
+                put("allow_ui_hot_update", BuildConfig.ALLOW_UI_HOT_UPDATE)
+            }.toString()
+        }
+
+        @JavascriptInterface
+        fun checkApkUpdate() {
+            runOnUiThread { checkForApkUpdate() }
+        }
+
+        @JavascriptInterface
+        fun openHostMenu() {
+            runOnUiThread { showHostOptionsDialog() }
+        }
+
+        @JavascriptInterface
+        fun resetUiBundle() {
+            runOnUiThread { confirmResetUiBundle() }
+        }
+    }
 
     companion object {
         private const val PREFS_NAME = "diceframe_android_prefs"

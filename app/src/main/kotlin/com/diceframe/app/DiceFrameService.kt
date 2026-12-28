@@ -1,4 +1,4 @@
-package io.github.eoeoy.diceframe
+package com.diceframe.app
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -77,20 +77,24 @@ class DiceFrameService : Service() {
                     ServerSnapshot(phase = ServerPhase.EXTRACTING, message = progress)
                 )
             }
-            val dataDir = File(filesDir, "diceframe_data").apply { mkdirs() }
+            val dataDir = dataDirFor(applicationContext)
 
             ServerStateBus.update(
                 ServerSnapshot(phase = ServerPhase.STARTING, message = "正在启动本地 Python 引擎…")
             )
             val py = Python.getInstance()
             val mod = py.getModule("android_server")
+            // port = -1 -> stick to preferred stable port 18765 so WebView localStorage persists across restarts
             val rawJson = mod.callAttr(
                 "start_server",
                 appRoot.absolutePath,
                 dataDir.absolutePath,
                 "127.0.0.1",
-                0,
+                -1,
                 true,
+                BuildConfig.VERSION_CODE,
+                BuildConfig.VERSION_NAME,
+                BuildConfig.UPDATE_REPO,
             ).toString()
 
             val obj = JSONObject(rawJson)
@@ -195,9 +199,11 @@ class DiceFrameService : Service() {
     companion object {
         private const val CHANNEL_ID = "diceframe_engine"
         private const val NOTIF_ID = 1001
-        const val ACTION_START = "io.github.eoeoy.diceframe.action.START"
-        const val ACTION_RESTART = "io.github.eoeoy.diceframe.action.RESTART"
-        const val ACTION_STOP = "io.github.eoeoy.diceframe.action.STOP"
+        const val ACTION_START = "com.diceframe.app.action.START"
+        const val ACTION_RESTART = "com.diceframe.app.action.RESTART"
+        const val ACTION_STOP = "com.diceframe.app.action.STOP"
+
+        fun dataDirFor(context: Context): File = File(context.filesDir, "diceframe_data").apply { mkdirs() }
 
         fun start(context: Context) {
             val intent = Intent(context, DiceFrameService::class.java).setAction(ACTION_START)
@@ -225,6 +231,15 @@ class DiceFrameService : Service() {
         fun mintBootstrapUrl(): String {
             if (!Python.isStarted()) return ""
             return Python.getInstance().getModule("android_server").callAttr("mint_bootstrap_url").toString()
+        }
+
+        fun resetUiBundle(context: Context): Boolean {
+            val dataDir = dataDirFor(context)
+            // Always clean on filesystem directly so escape hatch works even if Python failed to boot
+            val bundlesDir = File(dataDir, "ui_bundles")
+            File(bundlesDir, "active.json").delete()
+            File(bundlesDir, ".remote_cache.json").delete()
+            return true
         }
 
         fun fetchRecentLogs(maxLines: Int = 200): String {

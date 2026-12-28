@@ -22,21 +22,34 @@ val hasStableKeystore = !keystorePath.isNullOrBlank()
     && !keyAliasValue.isNullOrBlank()
     && !keyPasswordValue.isNullOrBlank()
 
+val updateRepo = (project.findProperty("DF_UPDATE_REPO")?.toString())?.takeIf { it.isNotBlank() }
+    ?: "EOEOY/diceframe-android"
+val coreVersionProp = (project.findProperty("DF_CORE_VERSION")?.toString())?.takeIf { it.isNotBlank() }
+    ?: "0.0.0"
+
 android {
-    namespace = "io.github.eoeoy.diceframe"
+    namespace = "com.diceframe.app"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "io.github.eoeoy.diceframe"
+        applicationId = "com.diceframe.app"
         minSdk = 26
         targetSdk = 35
         versionCode = (project.findProperty("DF_VERSION_CODE")?.toString()?.toIntOrNull()) ?: 1
         versionName = (project.findProperty("DF_VERSION_NAME")?.toString()) ?: "0.1.0-exp"
 
+        buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
+        buildConfigField("String", "CORE_VERSION", "\"$coreVersionProp\"")
+        buildConfigField("boolean", "ALLOW_UI_HOT_UPDATE", "true")
+
         ndk {
             // Python 3.13 on Chaquopy targets 64-bit ABIs (16KB page aligned).
             abiFilters += listOf("arm64-v8a")
         }
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     signingConfigs {
@@ -62,8 +75,6 @@ android {
             }
         }
         debug {
-            // When a stable keystore is configured, sign debug builds with it too
-            // so testers can upgrade in-place without losing local saves.
             if (hasStableKeystore) {
                 signingConfig = signingConfigs.getByName("stable")
             } else {
@@ -97,20 +108,16 @@ chaquopy {
     defaultConfig {
         version = "3.13"
 
-        // Allow passing custom buildPython path via -PDF_BUILD_PYTHON=/path/to/python3.13
         project.findProperty("DF_BUILD_PYTHON")?.toString()?.takeIf { it.isNotBlank() }?.let {
             buildPython(it)
         }
 
         // Core Python packages (src/, scripts/, tools/) are unpacked side-by-side with
         // templates/prompts/static-v3 under filesDir/app_root/ so relative __file__ paths match desktop.
-
         pip {
             if (localWheelsDir.isDirectory) {
                 options("--find-links", localWheelsDir.absolutePath)
             }
-            // Core runtime dependencies mirroring diceframe/requirements.txt
-            // (local onnxruntime/numpy/tokenizers intentionally excluded on mobile).
             install("aiohttp>=3.9,<4")
             // Chaquopy's prebuilt Android wheel index provides cryptography 42.0.8.
             install("cryptography>=42,<46")

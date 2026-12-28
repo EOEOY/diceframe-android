@@ -1,17 +1,27 @@
 """Embedded DiceFrame aiohttp server controller for Android (Chaquopy).
 
-This module composes DiceFrame's existing ``src.webui.*`` building blocks without
-importing top-level ``web_server.py`` (which performs module-global bootstrap and
-relies on main-thread signals / ``os.execv``).
+Composes DiceFrame's existing ``src.webui.*`` modules in a dedicated background
+thread without importing desktop ``web_server.py``.
 
-Security & UX:
-- Generates/persists a high-entropy loopback owner password inside Android's
-  private ``data_dir`` on first run (if no password is configured yet) so other
-  apps on the device cannot access ``127.0.0.1:<port>``.
-- Exposes a one-time loopback bootstrap route ``/__android_bootstrap?ticket=...``
-  that writes ``trpg_access_token`` into WebView's ``localStorage`` for this
-  origin and redirects to ``/``, giving users a seamless zero-password-prompt
-  first launch without leaking the token into logs or long-lived URLs.
+Key Android runtime guarantees:
+- **Stable loopback port** (default preferred ``18765``, fallback ``18766..18775``,
+  then ephemeral): keeps the WebView origin constant across restarts so
+  ``localStorage`` (language choice, onboarding tutorial completion, local card
+  vault, theme) persists permanently instead of resetting on every cold launch.
+- **Synchronous ES2024 HTML polyfill injection**: injects ``Promise.withResolvers``,
+  ``Object.groupBy``, ``Map.groupBy``, ``Array.prototype.toSorted/toReversed/with/
+  findLast/findLastIndex`` at the top of ``<head>`` on served HTML pages so older
+  Android System WebViews (Chromium 114-118) run ``frontend-v3`` and WebRTC peer
+  connect (``trystero``) without syntax/API errors.
+- **Android SELinux ``os.link`` fallback**: preserves exclusive-create semantics
+  for ``ServerIdentityStore`` when Android 9+ SELinux denies hard-linking.
+- **PC updater / SIGINT isolation**: intercepts desktop ``/api/system/update/*``
+  and ``/api/system/restart`` routes, tagging responses with
+  ``platform_channel="android-apk"`` and preventing accidental PC zip downloads
+  or ``SIGINT`` process termination.
+- **One-time loopback auto-auth**: ``/__android_bootstrap?ticket=...`` writes the
+  per-device loopback password into WebView ``localStorage`` without prompting on
+  first launch while keeping ``127.0.0.1`` protected from other apps.
 """
 
 from __future__ import annotations
@@ -40,17 +50,37 @@ _LOCAL_TOKEN_FILENAME = ".android_local_owner_token"
 _OS_LINK_PATCHED = False
 _OS_LINK_LOCK = threading.Lock()
 
+PREFERRED_PORT_START = 18765
+PREFERRED_PORT_END = 18775
+
+# Lightweight ES2023/ES2024 polyfills for older Android System WebViews (Chromium < 119).
+_WEBVIEW_POLYFILL_SCRIPT = (
+    "<script data-df-android-polyfill=\"1\">"
+    "(function(){"
+    "if(typeof Promise.withResolvers!=='function'){"
+    "Promise.withResolvers=function(){"
+    "var r,j,p=new Promise(function(res,rej){r=res;j=rej;});"
+    "return{promise:p,resolve:r,reject:j};};}"
+    "if(typeof Object.groupBy!=='function'){"
+    "Object.groupBy=function(items,cb){var o=Object.create(null),i=0;"
+    "for(var x of items){var k=cb(x,i++);(o[k]||(o[k]=[])).push(x);}return o;};}"
+    "if(typeof Map.groupBy!=='function'){"
+    "Map.groupBy=function(items,cb){var m=new Map(),i=0;"
+    "for(var x of items){var k=cb(x,i++);var a=m.get(k);if(!a){a=[];m.set(k,a);}a.push(x);}return m;};}"
+    "if(!Array.prototype.toSorted){Array.prototype.toSorted=function(fn){return this.slice().sort(fn);};}"
+    "if(!Array.prototype.toReversed){Array.prototype.toReversed=function(){return this.slice().reverse();};}"
+    "if(!Array.prototype.with){Array.prototype.with=function(i,v){var a=this.slice();var idx=i<0?a.length+i:i;"
+    "if(idx<0||idx>=a.length)throw new RangeError('Invalid index');a[idx]=v;return a;};}"
+    "if(!Array.prototype.findLast){Array.prototype.findLast=function(fn,t){for(var i=this.length-1;i>=0;i--){"
+    "if(fn.call(t,this[i],i,this))return this[i];}return undefined;};}"
+    "if(!Array.prototype.findLastIndex){Array.prototype.findLastIndex=function(fn,t){for(var i=this.length-1;i>=0;i--){"
+    "if(fn.call(t,this[i],i,this))return i;}return -1;};}"
+    "})();</script>"
+)
+
 
 def _install_android_os_link_fallback(logger: logging.Logger) -> None:
-    """Fallback for Android SELinux domains where hard-linking (os.link) is denied.
-
-    DiceFrame's ``ServerIdentityStore._create`` writes a private temporary file,
-    fsyncs it, and calls ``os.link(temp, target)`` to publish atomically without
-    clobbering an existing file. Android 9+ SELinux denies ``link()`` with EACCES
-    (``PermissionError``). When that happens, preserve the exclusive-create
-    semantics by raising ``FileExistsError`` if ``dst`` already exists and
-    otherwise publishing atomically via ``os.replace(src, dst)``.
-    """
+    """Fallback for Android SELinux domains where hard-linking (os.link) is denied."""
     global _OS_LINK_PATCHED
     if _OS_LINK_PATCHED:
         return
@@ -116,6 +146,18 @@ def _ensure_local_owner_token(data_path: Path) -> str:
     return token
 
 
+def _inject_polyfill_into_html(html: str) -> str:
+    if 'data-df-android-polyfill="1"' in html:
+        return html
+    lower = html.lower()
+    head_idx = lower.find("<head")
+    if head_idx != -1:
+        close_bracket = html.find(">", head_idx)
+        if close_bracket != -1:
+            return html[: close_bracket + 1] + _WEBVIEW_POLYFILL_SCRIPT + html[close_bracket + 1 :]
+    return _WEBVIEW_POLYFILL_SCRIPT + html
+
+
 class EmbeddedDiceFrameServer:
     """Thread-safe embedded server runner for Android / single-process hosts."""
 
@@ -133,6 +175,10 @@ class EmbeddedDiceFrameServer:
         self._error: str = ""
         self._local_token: str = ""
         self._bootstrap_tickets: set[str] = set()
+        self._android_version_code: int = 0
+        self._android_version_name: str = ""
+        self._update_repo: str = ""
+        self._restart_requested: bool = False
 
     def start(
         self,
@@ -140,8 +186,11 @@ class EmbeddedDiceFrameServer:
         data_dir: str,
         *,
         bind_host: str = "127.0.0.1",
-        port: int = 0,
+        port: int = -1,
         disable_ui_auto_update: bool = True,
+        android_version_code: int = 0,
+        android_version_name: str = "",
+        update_repo: str = "",
         startup_timeout_sec: float = 90.0,
     ) -> dict[str, Any]:
         logger = _install_log_capture()
@@ -158,7 +207,11 @@ class EmbeddedDiceFrameServer:
             self._bootstrap_url = ""
             self._port = 0
             self._error = ""
+            self._restart_requested = False
             self._bootstrap_tickets.clear()
+            self._android_version_code = int(android_version_code)
+            self._android_version_name = str(android_version_name or "")
+            self._update_repo = str(update_repo or "")
 
             root_path = Path(app_root).resolve()
             data_path = Path(data_dir).resolve()
@@ -242,6 +295,7 @@ class EmbeddedDiceFrameServer:
                 "port": self._port,
                 "version": self._version,
                 "error": self._error,
+                "restart_requested": self._restart_requested,
             }
 
     def _consume_ticket(self, candidate: str) -> bool:
@@ -254,25 +308,36 @@ class EmbeddedDiceFrameServer:
                     return True
         return False
 
+    def _candidate_ports(self, requested_port: int) -> list[int]:
+        if requested_port == 0:
+            return [0]
+        if requested_port > 0:
+            return [requested_port, *range(PREFERRED_PORT_START, PREFERRED_PORT_END + 1), 0]
+        # Default (-1): stick to stable port 18765 so WebView localStorage persists across restarts
+        return [*range(PREFERRED_PORT_START, PREFERRED_PORT_END + 1), 0]
+
     def _configure_environment(
         self,
         root_path: Path,
         data_path: Path,
         bind_host: str,
-        port: int,
+        port_hint: int,
         disable_ui_auto_update: bool,
     ) -> dict[str, str]:
         env = dict(os.environ)
         env["TRPG_DATA_DIR"] = str(data_path)
         env["TRPG_WEB_HOST"] = bind_host
         env["TRPG_WEB_HOSTS"] = bind_host
-        env["TRPG_WEB_PORT"] = str(port)
+        env["TRPG_WEB_PORT"] = str(port_hint if port_hint > 0 else PREFERRED_PORT_START)
         env["TRPG_WEB_HTTPS"] = "0"
         env["TRPG_OPEN_BROWSER"] = "0"
         env["TRPG_EMBEDDED_MOBILE"] = "1"
+        env["TRPG_RUNTIME_PROFILE"] = "embedded_mobile"
         env["TRPG_ACCESS_TOKEN"] = self._local_token
         if disable_ui_auto_update:
             env["TRPG_UI_AUTO_UPDATE"] = "0"
+        else:
+            env.pop("TRPG_UI_AUTO_UPDATE", None)
         for key in (
             "TRPG_DATA_DIR",
             "TRPG_WEB_HOST",
@@ -281,11 +346,14 @@ class EmbeddedDiceFrameServer:
             "TRPG_WEB_HTTPS",
             "TRPG_OPEN_BROWSER",
             "TRPG_EMBEDDED_MOBILE",
+            "TRPG_RUNTIME_PROFILE",
             "TRPG_ACCESS_TOKEN",
             "TRPG_UI_AUTO_UPDATE",
         ):
             if key in env:
                 os.environ[key] = env[key]
+            else:
+                os.environ.pop(key, None)
         root_str = str(root_path)
         if root_str in sys.path:
             sys.path.remove(root_str)
@@ -450,6 +518,10 @@ class EmbeddedDiceFrameServer:
             public["server_version"] = __version__
             public["min_client_version"] = MIN_CLIENT_VERSION
             public["embedded_mobile"] = True
+            public["platform_channel"] = "android-apk"
+            public["android_version_code"] = self._android_version_code
+            public["android_version_name"] = self._android_version_name
+            public["android_update_repo"] = self._update_repo
             return public
 
         bootstrap = WebUIBootstrap(
@@ -517,6 +589,103 @@ class EmbeddedDiceFrameServer:
             )
         )
 
+        @web.middleware
+        async def _android_runtime_middleware(request: web.Request, handler):
+            path = request.path
+
+            # 1. Isolate PC updater & SIGINT restart endpoints on Android.
+            if path == "/api/system/update/status":
+                return web.json_response(
+                    {
+                        "ok": True,
+                        "state": "idle",
+                        "platform_channel": "android-apk",
+                        "managed_by_host": True,
+                        "can_self_update": False,
+                        "install_kind": "android-apk",
+                        "current_version": __version__,
+                        "android_version_code": self._android_version_code,
+                        "android_version_name": self._android_version_name,
+                        "update_repo": self._update_repo,
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+
+            if path == "/api/system/update/check":
+                return web.json_response(
+                    {
+                        "ok": True,
+                        "has_update": False,
+                        "platform_channel": "android-apk",
+                        "managed_by_host": True,
+                        "current_version": __version__,
+                        "latest_version": __version__,
+                        "android_version_code": self._android_version_code,
+                        "android_version_name": self._android_version_name,
+                        "update_repo": self._update_repo,
+                        "message": "Android updates are managed via the native APK update channel (tap the DF button -> 检查 App 更新).",
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+
+            if path in (
+                "/api/system/update/download",
+                "/api/system/update/apply",
+                "/api/system/update/rollback",
+            ):
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error_code": "android_managed_update",
+                        "platform_channel": "android-apk",
+                        "error": "Android 端请点击右侧 DF 浮标 -> 检查 App 更新进行覆盖升级，不支持桌面压缩包自更新。",
+                    },
+                    status=400,
+                    headers={"Cache-Control": "no-store"},
+                )
+
+            if path == "/api/system/restart" and request.method == "POST":
+                with self._lock:
+                    self._restart_requested = True
+                return web.json_response(
+                    {
+                        "ok": True,
+                        "restarting": False,
+                        "managed_by_host": True,
+                        "platform_channel": "android-apk",
+                        "message": "请通过右侧 DF 浮标 -> 重启本机引擎完成重启。",
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+
+            resp = await handler(request)
+
+            # 2. Inject ES2023/ES2024 polyfills synchronously into served HTML documents
+            #    so older Android System WebViews (Chromium < 119) support Promise.withResolvers.
+            try:
+                if isinstance(resp, web.FileResponse):
+                    file_path = Path(getattr(resp, "_path", ""))
+                    if file_path.suffix.lower() in (".html", ".htm") and file_path.is_file():
+                        raw_html = file_path.read_text(encoding="utf-8")
+                        patched = _inject_polyfill_into_html(raw_html)
+                        return web.Response(
+                            text=patched,
+                            status=resp.status,
+                            content_type="text/html",
+                            charset="utf-8",
+                            headers={"Cache-Control": "no-cache"},
+                        )
+                elif isinstance(resp, web.Response) and resp.content_type == "text/html":
+                    text = resp.text
+                    if text:
+                        resp.text = _inject_polyfill_into_html(text)
+            except Exception:
+                logger.exception("HTML polyfill injection failed for %s", path)
+
+            return resp
+
+        app.middlewares.insert(0, _android_runtime_middleware)
+
         async def _android_bootstrap_handler(request: web.Request) -> web.Response:
             remote = str(request.remote or "")
             if remote not in ("127.0.0.1", "::1", "localhost"):
@@ -527,7 +696,7 @@ class EmbeddedDiceFrameServer:
             token_json = json.dumps(self._local_token)
             html = (
                 "<!doctype html><html><head><meta charset='utf-8'><title>DiceFrame</title></head>"
-                "<body style='background:#0f172a;color:#e2e8f0;font-family:sans-serif;"
+                "<body style='background:#120f0c;color:#e2e8f0;font-family:sans-serif;"
                 "display:flex;align-items:center;justify-content:center;height:100vh;margin:0;'>"
                 "<script>"
                 f"try{{localStorage.setItem('trpg_access_token',{token_json});}}catch(e){{}}"
@@ -551,8 +720,20 @@ class EmbeddedDiceFrameServer:
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         try:
-            site = web.TCPSite(runner, host=bind_host, port=requested_port)
-            await site.start()
+            site = None
+            last_err: OSError | None = None
+            for candidate in self._candidate_ports(requested_port):
+                try:
+                    attempt = web.TCPSite(runner, host=bind_host, port=candidate)
+                    await attempt.start()
+                    site = attempt
+                    break
+                except OSError as exc:
+                    last_err = exc
+                    logger.warning("Port %s unavailable (%s); trying next candidate", candidate, exc)
+
+            if site is None:
+                raise OSError(f"Failed to bind any loopback port: {last_err}")
 
             actual_port = requested_port
             sockets = getattr(getattr(site, "_server", None), "sockets", None) or []
@@ -578,7 +759,13 @@ class EmbeddedDiceFrameServer:
                 self._url = url
                 self._port = actual_port
                 self._version = __version__
-            logger.info("Embedded DiceFrame server listening on %s (version=%s)", url, __version__)
+            logger.info(
+                "Embedded DiceFrame server listening on %s (core=%s, android=%s/%s)",
+                url,
+                __version__,
+                self._android_version_name or "dev",
+                self._android_version_code,
+            )
             self._ready_event.set()
             await stop_event.wait()
         finally:
@@ -594,8 +781,11 @@ def start_server(
     app_root: str,
     data_dir: str,
     bind_host: str = "127.0.0.1",
-    port: int = 0,
+    port: int = -1,
     disable_ui_auto_update: bool = True,
+    android_version_code: int = 0,
+    android_version_name: str = "",
+    update_repo: str = "",
 ) -> str:
     """Chaquopy entry point: starts embedded server and returns JSON status."""
     status = _SERVER.start(
@@ -604,6 +794,9 @@ def start_server(
         bind_host=bind_host,
         port=int(port),
         disable_ui_auto_update=bool(disable_ui_auto_update),
+        android_version_code=int(android_version_code),
+        android_version_name=str(android_version_name or ""),
+        update_repo=str(update_repo or ""),
     )
     return json.dumps(status, ensure_ascii=False)
 
@@ -616,6 +809,18 @@ def stop_server(timeout_sec: float = 10.0) -> bool:
 def mint_bootstrap_url() -> str:
     """Chaquopy entry point: mint a fresh one-time login bootstrap URL."""
     return _SERVER.mint_bootstrap_url()
+
+
+def reset_ui_bundle(data_dir: str) -> str:
+    """Escape hatch: clear external UI bundle pointer so WebUI falls back to built-in static-v3."""
+    bundles_dir = Path(data_dir) / "ui_bundles"
+    removed: list[str] = []
+    for filename in ("active.json", ".remote_cache.json"):
+        target = bundles_dir / filename
+        if target.exists():
+            target.unlink(missing_ok=True)
+            removed.append(filename)
+    return json.dumps({"ok": True, "removed": removed}, ensure_ascii=False)
 
 
 def get_status() -> str:
