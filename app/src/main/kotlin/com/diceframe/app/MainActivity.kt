@@ -428,11 +428,14 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 fileChooserCallback?.onReceiveValue(null)
                 fileChooserCallback = filePathCallback
-                val intent = runCatching { fileChooserParams?.createIntent() }.getOrNull()
-                    ?: Intent(Intent.ACTION_GET_CONTENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "*/*"
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    // Always allow */* so OEM Android file pickers never grey out .dfhandoff.zip / .json files.
+                    type = "*/*"
+                    if (fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                     }
+                }
                 return try {
                     fileChooserLauncher.launch(intent)
                     true
@@ -465,10 +468,23 @@ class MainActivity : AppCompatActivity() {
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             if (url.startsWith("http://") || url.startsWith("https://")) {
                 val filename = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                val cookies = CookieManager.getInstance().getCookie(url)
+                val host = runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault("")
+                if (host == "127.0.0.1" || host == "localhost" || host == "::1") {
+                    NativeFileExporter.downloadLocalUrlAsync(
+                        activity = this,
+                        executor = ioExecutor,
+                        url = url,
+                        userAgent = userAgent,
+                        cookies = cookies,
+                        fallbackFilename = filename,
+                        rawMimeType = mimeType,
+                    )
+                    return@setDownloadListener
+                }
                 val req = DownloadManager.Request(Uri.parse(url)).apply {
                     setMimeType(mimeType)
                     addRequestHeader("User-Agent", userAgent)
-                    val cookies = CookieManager.getInstance().getCookie(url)
                     if (!cookies.isNullOrBlank()) addRequestHeader("Cookie", cookies)
                     setTitle(filename)
                     setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
@@ -566,7 +582,7 @@ class MainActivity : AppCompatActivity() {
                 subtitle = HostStrings.t("cc_handoff_sub"),
                 badge = HostStrings.t("cc_handoff_badge"),
                 accent = true,
-            ) { openHandoffSyncDialog() },
+            ) { openUnifiedHandoffPage() },
             DfSheetDialog.ActionItem(
                 title = HostStrings.t("cc_update_title"),
                 subtitle = if (hasNew && foundUpdate != null) {
@@ -628,12 +644,12 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun openHandoffSyncDialog() {
-        HandoffSyncDialog(this, ioExecutor) {
-            if (!isRemoteMode()) {
-                webView.reload()
-            }
-        }.show()
+    private fun openUnifiedHandoffPage() {
+        if (webView.visibility != View.VISIBLE || loadedOrigin.isBlank()) {
+            Toast.makeText(this, HostStrings.t("local_not_ready"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        webView.evaluateJavascript("window.location.hash = '#/settings?section=handoff';", null)
     }
 
     // ---- Automatic & Manual APK Updates ----
@@ -909,7 +925,18 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun openHandoffSync() {
-            runOnUiThread { openHandoffSyncDialog() }
+            runOnUiThread { openUnifiedHandoffPage() }
+        }
+
+        @JavascriptInterface
+        fun saveBase64File(filename: String, mimeType: String, base64Data: String) {
+            NativeFileExporter.saveBase64Async(
+                activity = this@MainActivity,
+                executor = ioExecutor,
+                rawFilename = filename,
+                rawMimeType = mimeType,
+                base64Data = base64Data,
+            )
         }
 
         @JavascriptInterface

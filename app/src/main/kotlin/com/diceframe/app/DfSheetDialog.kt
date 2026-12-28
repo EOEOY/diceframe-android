@@ -26,7 +26,7 @@ import android.widget.TextView
  * Unified DiceFrame dark-gold native UI dialog kit matching frontend-v3 aesthetics
  * (#120F0C obsidian canvas, #1A1510 elevated card, #D8AD52 warm gold accents).
  *
- * Replaces all stock Android AlertDialogs across MainActivity and HandoffSyncDialog:
+ * Replaces stock Android AlertDialogs across MainActivity and NativeFileExporter:
  * - showActionSheet : bottom sheet list menu
  * - showFormSheet   : styled bottom sheet form with rounded gold-focus inputs & checkboxes
  * - showConfirm     : dark-gold card dialog for info / error / confirm / 3-way conflict
