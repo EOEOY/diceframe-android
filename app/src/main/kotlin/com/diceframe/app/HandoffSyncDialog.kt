@@ -78,7 +78,7 @@ class HandoffSyncDialog(
     private fun showPeersMenu() {
         runWithLoading("正在读取已配对电脑…") {
             callLocalApi("GET", "/api/sync/handoff/peers")
-        } onSuccess@{ res ->
+        }.onSuccess { res ->
             val peers = res.json.optJSONArray("peers") ?: JSONArray()
             val peerList = mutableListOf<JSONObject>()
             val actions = mutableListOf<DfSheetDialog.ActionItem>()
@@ -175,7 +175,7 @@ class HandoffSyncDialog(
                 }
                 runWithLoading("正在连接并配对电脑…") {
                     callLocalApi("POST", "/api/sync/handoff/peers/pair", payload)
-                } onSuccess@{ res ->
+                }.onSuccess { res ->
                     val peer = res.json.optJSONObject("peer")
                     if (peer != null) {
                         val modeTip = if (peer.optBoolean("supports_handoff", false)) {
@@ -203,7 +203,7 @@ class HandoffSyncDialog(
                 val peerId = peer.optString("id")
                 runWithLoading("正在移除配对记录…") {
                     callLocalApi("DELETE", "/api/sync/handoff/peers/$peerId")
-                } onSuccess@{
+                }.onSuccess {
                     Toast.makeText(activity, "已删除配对", Toast.LENGTH_SHORT).show()
                     showPeersMenu()
                 }
@@ -217,7 +217,7 @@ class HandoffSyncDialog(
         val peerName = peer.optString("label").ifBlank { peer.optString("url") }
         runWithLoading("正在对比手机与「$peerName」的对局…") {
             callLocalApi("GET", "/api/sync/handoff/peers/$peerId/compare")
-        } onSuccess@{ res ->
+        }.onSuccess { res ->
             val mode = res.json.optString("mode", "handoff")
             val items = res.json.optJSONArray("items") ?: JSONArray()
             if (items.length() == 0) {
@@ -302,7 +302,7 @@ class HandoffSyncDialog(
 
         runWithLoading(loadingMsg, handleConflictExternally = true) {
             callLocalApi("POST", path, payload)
-        } onResult@{ res ->
+        }.onResult { res ->
             if (res.status == 409 || res.json.optString("error_code") == "HANDOFF_CONFLICT") {
                 showConflictResolutionDialog(
                     targetLabel = if (isPush) "电脑" else "手机",
@@ -342,7 +342,7 @@ class HandoffSyncDialog(
     private fun showWebDavMenu() {
         runWithLoading("正在读取 WebDAV 配置…") {
             callLocalApi("GET", "/api/sync/handoff/webdav/config")
-        } onSuccess@{ res ->
+        }.onSuccess { res ->
             val cfg = res.json.optJSONObject("webdav") ?: JSONObject()
             val configured = cfg.optBoolean("enabled", false) && cfg.optString("url").isNotBlank()
             val encTag = if (cfg.optBoolean("encrypted", false)) "已启用端到端加密" else "未加密"
@@ -444,7 +444,7 @@ class HandoffSyncDialog(
                 }
                 runWithLoading("正在保存 WebDAV 配置…") {
                     callLocalApi("POST", "/api/sync/handoff/webdav/config", payload)
-                } onSuccess@{
+                }.onSuccess {
                     Toast.makeText(activity, "WebDAV 配置已保存", Toast.LENGTH_SHORT).show()
                     showWebDavMenu()
                 }
@@ -456,7 +456,7 @@ class HandoffSyncDialog(
     private fun compareWithWebDav() {
         runWithLoading("正在读取 WebDAV 云端目录并比对…") {
             callLocalApi("GET", "/api/sync/handoff/webdav/compare")
-        } onSuccess@{ res ->
+        }.onSuccess { res ->
             val items = res.json.optJSONArray("items") ?: JSONArray()
             if (items.length() == 0) {
                 AlertDialog.Builder(activity)
@@ -521,7 +521,7 @@ class HandoffSyncDialog(
 
         runWithLoading(loadingMsg, handleConflictExternally = true) {
             callLocalApi("POST", path, payload)
-        } onResult@{ res ->
+        }.onResult { res ->
             if (res.status == 409 || res.json.optString("error_code") == "HANDOFF_CONFLICT") {
                 showConflictResolutionDialog(
                     targetLabel = if (isPush) "云端快照" else "手机本地",
@@ -557,7 +557,7 @@ class HandoffSyncDialog(
     private fun showLocalCatalog() {
         runWithLoading("正在扫描本机对局…") {
             callLocalApi("GET", "/api/sync/handoff/catalog")
-        } onSuccess@{ res ->
+        }.onSuccess { res ->
             val games = res.json.optJSONArray("games") ?: JSONArray()
             val text = buildString {
                 append("实例 ID：${res.json.optString("server_instance_id").ifBlank { "(未初始化)" }}\n\n")
@@ -699,7 +699,7 @@ class HandoffSyncDialog(
         val handleConflictExternally: Boolean,
         val block: () -> ApiResult,
     ) {
-        infix fun onSuccess(handler: (ApiResult) -> Unit) {
+        fun onSuccess(handler: (ApiResult) -> Unit) {
             onResult { res ->
                 if (res.status in 200..299 && res.json.optBoolean("ok", true)) {
                     handler(res)
@@ -714,7 +714,7 @@ class HandoffSyncDialog(
             }
         }
 
-        infix fun onResult(handler: (ApiResult) -> Unit) {
+        fun onResult(handler: (ApiResult) -> Unit) {
             val loading = AlertDialog.Builder(activity)
                 .setMessage(loadingMessage)
                 .setCancelable(false)
