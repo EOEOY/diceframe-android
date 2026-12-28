@@ -161,7 +161,7 @@ flowchart TB
 ```
 
 - **`versionCode` 单调递增公式**：`major * 1_000_000 + minor * 10_000 + patch * 100 + build_rev`（统一由 `scripts/release_meta.py` 计算，禁止散落多份实现）。
-  - `build_rev`（`1..99`）按本仓 Releases / Git Tags 中同一 `major.minor.patch`（含预发布）已占用的最大序号自动 `+1`，与 CI 定时轮询空转次数完全解耦；耗尽 99 时 fail-closed 报错，避免产生重复 `versionCode`。
+  - `build_rev`（`1..99`）按本仓 Releases / Git Tags 中同一 `major.minor.patch`（含预发布）已占用的最大序号自动 `+1`，与 CI 定时轮询空转次数完全解耦；耗尽 99 时停止构建。自动分配需要成功读完远端 Tags 和 Releases 两份记录。定时同步、上游派发与手动发布共享同一并发组，从查询版本历史到发布完成依次执行。
 - **双通道隔离**：含连字符的预发布版本（如 `v5.1.0-rc.1`）或显式 `prerelease=true` 必须标记为 GitHub Pre-release，**不得覆盖 `releases/latest`**。
 - **签名稳定性**：正式 Release 必须使用 Secrets 中的同一份 PKCS12 keystore（`ANDROID_KEYSTORE_BASE64`）签名，保证覆盖安装不丢失用户数据。
 - **ABI 与页对齐**：`minSdk = 26`、`targetSdk = 35`、`abiFilters = ["arm64-v8a"]`，原生依赖（含 `pydantic-core`）必须满足 Android 15+ 16KB 页对齐（`-Wl,-z,max-page-size=16384`）。
