@@ -56,6 +56,7 @@ android {
         if (hasStableKeystore) {
             create("stable") {
                 storeFile = File(keystorePath!!)
+                storeType = "PKCS12"
                 storePassword = keystorePassword
                 keyAlias = keyAliasValue
                 keyPassword = keyPasswordValue
