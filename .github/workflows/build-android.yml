@@ -18,14 +18,118 @@ on:
         default: false
   repository_dispatch:
     types: [diceframe-core-updated]
+  schedule:
+    # Auto-poll upstream diceframe/diceframe releases every 2 hours as a zero-secret fallback
+    - cron: "17 */2 * * *"
   push:
     branches: ["main"]
+    paths-ignore:
+      - "README.md"
+      - "docs/**"
 
 permissions:
   contents: write
 
+concurrency:
+  group: android-apk-build-${{ github.event_name }}
+  cancel-in-progress: false
+
 jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.decide.outputs.should_build }}
+      diceframe_repo: ${{ steps.decide.outputs.diceframe_repo }}
+      diceframe_ref: ${{ steps.decide.outputs.diceframe_ref }}
+      publish_release: ${{ steps.decide.outputs.publish_release }}
+    steps:
+      - name: Determine whether to build and release
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REPO: ${{ github.event.client_payload.diceframe_repo || github.event.inputs.diceframe_repo || 'diceframe/diceframe' }}
+          INPUT_REF: ${{ github.event.client_payload.diceframe_ref || github.event.inputs.diceframe_ref || 'main' }}
+          INPUT_PUBLISH: ${{ github.event.inputs.publish_release || github.event.client_payload.publish_release || 'false' }}
+          CURRENT_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import urllib.request
+
+          event = os.environ["EVENT_NAME"]
+          repo = os.environ["INPUT_REPO"]
+          ref = os.environ["INPUT_REF"]
+          publish = str(os.environ["INPUT_PUBLISH"]).lower() == "true"
+          current_repo = os.environ["CURRENT_REPO"]
+
+          def write_out(should: bool, target_repo: str, target_ref: str, pub: bool) -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"should_build={'true' if should else 'false'}\n")
+                  fh.write(f"diceframe_repo={target_repo}\n")
+                  fh.write(f"diceframe_ref={target_ref}\n")
+                  fh.write(f"publish_release={'true' if pub else 'false'}\n")
+
+          if event == "repository_dispatch":
+              write_out(True, repo, ref, True)
+              raise SystemExit(0)
+
+          if event != "schedule":
+              write_out(True, repo, ref, publish)
+              raise SystemExit(0)
+
+          # Scheduled sync: compare latest stable release of diceframe/diceframe with our latest manifest
+          def gh_json(endpoint: str):
+              res = subprocess.run(
+                  ["gh", "api", endpoint],
+                  capture_output=True,
+                  text=True,
+              )
+              if res.returncode != 0:
+                  return None
+              return json.loads(res.stdout)
+
+          upstream = gh_json(f"repos/{repo}/releases/latest")
+          if not isinstance(upstream, dict):
+              print("No upstream stable release found; skipping scheduled build.")
+              write_out(False, repo, ref, False)
+              raise SystemExit(0)
+
+          upstream_tag = str(upstream.get("tag_name") or "").strip()
+          upstream_ver = upstream_tag.lstrip("v")
+          if not upstream_ver or upstream_tag.startswith("ui-v"):
+              print(f"Skipping non-core upstream tag: {upstream_tag}")
+              write_out(False, repo, ref, False)
+              raise SystemExit(0)
+
+          current_core_ver = ""
+          android_rel = gh_json(f"repos/{current_repo}/releases/latest")
+          if isinstance(android_rel, dict):
+              for asset in android_rel.get("assets") or []:
+                  if asset.get("name") == "android-manifest.json":
+                      dl_url = asset.get("browser_download_url")
+                      if dl_url:
+                          try:
+                              with urllib.request.urlopen(dl_url, timeout=15) as resp:
+                                  manifest = json.loads(resp.read().decode("utf-8"))
+                                  current_core_ver = str(manifest.get("core_version") or "").strip()
+                          except Exception as exc:
+                              print(f"Warning: failed to read current manifest: {exc}")
+
+          print(f"Upstream latest core: {upstream_ver} (tag {upstream_tag}); current Android core: {current_core_ver or '(none)'}")
+          if current_core_ver == upstream_ver:
+              print("Android release is already up to date with upstream core.")
+              write_out(False, repo, upstream_tag, False)
+          else:
+              print(f"New upstream core {upstream_tag} detected! Triggering signed Android release build.")
+              write_out(True, repo, upstream_tag, True)
+          PY
+
   build-apk:
+    needs: [check-upstream]
+    if: needs.check-upstream.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -36,8 +140,8 @@ jobs:
       - name: Checkout DiceFrame core
         uses: actions/checkout@v4
         with:
-          repository: ${{ github.event.client_payload.diceframe_repo || github.event.inputs.diceframe_repo || 'diceframe/diceframe' }}
-          ref: ${{ github.event.client_payload.diceframe_ref || github.event.inputs.diceframe_ref || 'main' }}
+          repository: ${{ needs.check-upstream.outputs.diceframe_repo }}
+          ref: ${{ needs.check-upstream.outputs.diceframe_ref }}
           path: core-src
 
       - name: Resolve DiceFrame core version & monotonic Android versionCode
@@ -266,7 +370,7 @@ jobs:
           retention-days: 14
 
       - name: Publish GitHub Release (with android-manifest.json for in-app updates)
-        if: github.event.inputs.publish_release == 'true' || github.event_name == 'repository_dispatch'
+        if: needs.check-upstream.outputs.publish_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
