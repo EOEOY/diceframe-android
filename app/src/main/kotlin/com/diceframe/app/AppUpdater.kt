@@ -82,35 +82,7 @@ object AppUpdater {
         for (candidateUrl in buildMirrorCandidates(release.apkUrl)) {
             try {
                 if (tmpFile.exists()) tmpFile.delete()
-                val request = Request.Builder().url(candidateUrl).get().build()
-                HttpClients.defaultClient.newCall(request).execute().use { resp ->
-                    if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code} for $candidateUrl")
-                    val body = resp.body ?: throw IllegalStateException("Empty APK response body")
-                    val total = body.contentLength().takeIf { it > 0 } ?: release.sizeBytes
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    var downloaded = 0L
-
-                    BufferedInputStream(body.byteStream(), 64 * 1024).use { input ->
-                        FileOutputStream(tmpFile).use { output ->
-                            val buf = ByteArray(64 * 1024)
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read <= 0) break
-                                output.write(buf, 0, read)
-                                digest.update(buf, 0, read)
-                                downloaded += read
-                                onProgress(downloaded, total)
-                            }
-                        }
-                    }
-
-                    val actualSha = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
-                    if (release.sha256.isNotBlank() && actualSha != release.sha256) {
-                        tmpFile.delete()
-                        throw SecurityException(HostStrings.t("upd_err_sha"))
-                    }
-                }
-
+                downloadFromCandidate(candidateUrl, tmpFile, release, onProgress)
                 if (targetFile.exists()) targetFile.delete()
                 if (!tmpFile.renameTo(targetFile)) {
                     throw IllegalStateException(HostStrings.t("upd_err_write"))
@@ -121,6 +93,49 @@ object AppUpdater {
             }
         }
         return Result.failure(lastError ?: IllegalStateException(HostStrings.t("upd_err_download")))
+    }
+
+    private fun downloadFromCandidate(
+        candidateUrl: String,
+        tmpFile: File,
+        release: AndroidReleaseInfo,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+    ) {
+        val request = Request.Builder().url(candidateUrl).get().build()
+        HttpClients.defaultClient.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code} for $candidateUrl")
+            val body = resp.body ?: throw IllegalStateException("Empty APK response body")
+            val total = body.contentLength().takeIf { it > 0 } ?: release.sizeBytes
+            val actualSha = streamToFileWithSha256(body.byteStream(), tmpFile, total, onProgress)
+            if (release.sha256.isNotBlank() && actualSha != release.sha256) {
+                tmpFile.delete()
+                throw SecurityException(HostStrings.t("upd_err_sha"))
+            }
+        }
+    }
+
+    private fun streamToFileWithSha256(
+        rawStream: java.io.InputStream,
+        tmpFile: File,
+        totalBytes: Long,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+    ): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var downloaded = 0L
+        BufferedInputStream(rawStream, 64 * 1024).use { input ->
+            FileOutputStream(tmpFile).use { output ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    output.write(buf, 0, read)
+                    digest.update(buf, 0, read)
+                    downloaded += read
+                    onProgress(downloaded, totalBytes)
+                }
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
     }
 
     fun canRequestInstallPackages(context: Context): Boolean {
