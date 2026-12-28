@@ -19,8 +19,8 @@ import java.util.concurrent.ExecutorService
 
 /**
  * Native Android UI for DiceFrame cross-device game handoff sync:
- * - Channel A: Direct / LAN / Tailscale peer sync (via /api/pairing + /api/sync/handoff/peers/*)
- * - Channel B: End-to-end encrypted WebDAV snapshot relay (/api/sync/handoff/webdav/*)
+ * - Channel A: Direct / LAN / Tailscale peer sync (via /api/pairing + /api/sync/handoff/peers)
+ * - Channel B: End-to-end encrypted WebDAV snapshot relay (/api/sync/handoff/webdav)
  *
  * All network operations run through the embedded local Python engine at 127.0.0.1:<port>
  * so packaging, memory extraction, 3-way conflict detection, backup creation, and AES-256-GCM
