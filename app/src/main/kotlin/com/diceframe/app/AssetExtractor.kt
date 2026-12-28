@@ -24,7 +24,7 @@ object AssetExtractor {
             }
         }
 
-        onProgress("正在解压 DiceFrame 核心与前端资源…")
+        onProgress(HostStrings.t("extracting_assets"))
         val stagingDir = File(context.filesDir, "app_root_staging")
         if (stagingDir.exists()) {
             stagingDir.deleteRecursively()
@@ -57,7 +57,7 @@ object AssetExtractor {
                         }
                         extractedCount++
                         if (extractedCount % 400 == 0) {
-                            onProgress("正在解压资源文件（已处理 $extractedCount 项）…")
+                            onProgress(HostStrings.t("extracting_count", extractedCount))
                         }
                     }
                     zis.closeEntry()

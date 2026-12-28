@@ -6,6 +6,7 @@ import android.app.Activity
 import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -14,6 +15,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -27,8 +30,8 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
-import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -36,7 +39,6 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -63,12 +65,23 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     private lateinit var retryButton: Button
     private lateinit var scanButton: Button
     private lateinit var remoteButton: Button
-    private lateinit var floatingMenuButton: TextView
+    private lateinit var floatingControlButton: FrameLayout
+    private lateinit var floatingUpdateDot: View
 
     private lateinit var hostPrefs: HostPrefs
     private lateinit var hapticsManager: HapticsManager
     private lateinit var webViewHealth: WebViewHealthInfo
     private lateinit var bridgeHost: AndroidBridgeHost
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val dimFloatingButtonRunnable = Runnable {
+        if (::floatingControlButton.isInitialized) {
+            floatingControlButton.animate()
+                .alpha(FLOATING_IDLE_ALPHA)
+                .setDuration(420L)
+                .start()
+        }
+    }
 
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermission: PermissionRequest? = null
@@ -80,7 +93,10 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     private var loadedOrigin: String = ""
     private var activeLocalOrigin: String = ""
     private var pendingPeerRouteHash: String? = null
+    @Volatile
+    private var availableRelease: AndroidReleaseInfo? = null
 
+    private val legacyPrefs by lazy { getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
     private val ioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "diceframe-ui-io").apply { isDaemon = true }
     }
@@ -148,16 +164,12 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = false
-        }
-
+        HostStrings.init(this)
         hostPrefs = HostPrefs(this)
         hapticsManager = HapticsManager(this, hostPrefs)
         webViewHealth = WebViewHealthChecker.inspect(this)
 
+        configureImmersiveSystemBars()
         buildLayout()
         applySystemBarInsets()
         configureWebView()
@@ -172,6 +184,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             DiceFrameService.start(this)
         }
 
+        scheduleSilentUpdateCheck()
         handleIncomingIntent(intent)
     }
 
@@ -200,6 +213,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
 
     override fun onDestroy() {
         bridgeHost.onDestroy()
+        uiHandler.removeCallbacks(dimFloatingButtonRunnable)
         ServerStateBus.unsubscribe(stateListener)
         ioExecutor.shutdownNow()
         webView.destroy()
@@ -208,13 +222,50 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
 
     // --- CoreHostActions ---
 
-    override fun onCheckApkUpdate() = checkForApkUpdate()
+    override fun onCheckApkUpdate() = checkForApkUpdate(silent = false)
 
-    override fun onOpenHostMenu() = showHostOptionsDialog()
+    override fun onOpenHostMenu() = showControlCenter()
 
     override fun onResetUiBundle() = confirmResetUiBundle()
 
-    // --- Layout & WebView Setup ---
+    override fun onOpenHandoffSync() = openHandoffSyncDialog()
+
+    override fun onSyncSystemBars(bgHex: String, isLight: Boolean) = applyDynamicSystemBarTheme(bgHex, isLight)
+
+    override fun onSyncLocale(locale: String) {
+        HostStrings.setLocale(applicationContext, locale)
+        runOnUiThread {
+            if (::floatingControlButton.isInitialized) {
+                floatingControlButton.contentDescription = HostStrings.t("cc_cdesc")
+            }
+        }
+    }
+
+    // --- System Bars & Layout ---
+
+    @Suppress("DEPRECATION")
+    private fun configureImmersiveSystemBars() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+    }
+
+    private fun applyDynamicSystemBarTheme(bgHex: String, isLight: Boolean) {
+        val parsed = runCatching { Color.parseColor(bgHex) }.getOrNull() ?: return
+        rootContainer.setBackgroundColor(parsed)
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = isLight
+            isAppearanceLightNavigationBars = isLight
+        }
+    }
 
     private fun buildLayout() {
         rootContainer = FrameLayout(this).apply {
@@ -244,15 +295,15 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         statusTitle = TextView(this).apply {
             text = "DiceFrame"
             textSize = 24f
-            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextColor(Color.parseColor("#D8AD52"))
             gravity = Gravity.CENTER
         }
         overlayView.addView(statusTitle)
 
         statusSubtitle = TextView(this).apply {
-            text = "正在准备运行环境…"
+            text = HostStrings.t("preparing_env")
             textSize = 14f
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Color.parseColor("#A69B8A"))
             gravity = Gravity.CENTER
             setPadding(0, dp(10), 0, dp(16))
         }
@@ -269,7 +320,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         }
         errorScroll = ScrollView(this).apply {
             visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#1E293B"))
+            setBackgroundColor(Color.parseColor("#1A1510"))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
@@ -289,7 +340,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         }
 
         retryButton = Button(this).apply {
-            text = "重试启动"
+            text = HostStrings.t("retry_start")
             visibility = View.GONE
             setOnClickListener {
                 loadedOrigin = ""
@@ -305,38 +356,54 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         buttonRow.addView(scanButton)
 
         remoteButton = Button(this).apply {
-            text = "远程服务器"
-            setOnClickListener { showHostOptionsDialog() }
+            text = HostStrings.t("control_or_remote")
+            setOnClickListener { showControlCenter() }
         }
         buttonRow.addView(remoteButton)
         overlayView.addView(buttonRow)
         rootContainer.addView(overlayView)
 
-        // Compact draggable pill to access host menu without blocking top/bottom UI bars
-        floatingMenuButton = TextView(this).apply {
-            text = "DF"
-            textSize = 11f
-            setTextColor(Color.parseColor("#E2E8F0"))
+        // Compact draggable dark-gold gear icon floating button with update badge dot
+        floatingControlButton = FrameLayout(this).apply {
+            contentDescription = HostStrings.t("cc_cdesc")
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#B31E293B"))
-                cornerRadius = dp(16).toFloat()
-                setStroke(dp(1), Color.parseColor("#66475569"))
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#CC1B1611"))
+                setStroke(dp(1), Color.parseColor("#88D8AD52"))
             }
-            setPadding(dp(11), dp(7), dp(11), dp(7))
-            gravity = Gravity.CENTER
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER_VERTICAL or Gravity.END,
-            ).apply {
-                marginEnd = dp(8)
+            elevation = dp(4).toFloat()
+            layoutParams = FrameLayout.LayoutParams(dp(42), dp(42), Gravity.CENTER_VERTICAL or Gravity.END).apply {
+                marginEnd = dp(10)
             }
+
+            val icon = ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_settings_gear)
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+            }
+            addView(icon)
+
+            floatingUpdateDot = View(this@MainActivity).apply {
+                visibility = View.GONE
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#EF4444"))
+                    setStroke(dp(1), Color.parseColor("#181410"))
+                }
+                layoutParams = FrameLayout.LayoutParams(dp(9), dp(9), Gravity.TOP or Gravity.END).apply {
+                    topMargin = dp(4)
+                    marginEnd = dp(4)
+                }
+            }
+            addView(floatingUpdateDot)
+
             installDraggableClick(this) {
                 hapticsManager.playEvent("select")
-                showHostOptionsDialog()
+                showControlCenter()
             }
+            alpha = FLOATING_IDLE_ALPHA
         }
-        rootContainer.addView(floatingMenuButton)
+        rootContainer.addView(floatingControlButton)
 
         setContentView(rootContainer)
     }
@@ -358,6 +425,20 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         ViewCompat.requestApplyInsets(rootContainer)
     }
 
+    private fun wakeFloatingButton(autoDimDelayMs: Long = FLOATING_IDLE_DELAY_MS) {
+        uiHandler.removeCallbacks(dimFloatingButtonRunnable)
+        if (::floatingControlButton.isInitialized) {
+            floatingControlButton.animate().cancel()
+            floatingControlButton.animate()
+                .alpha(FLOATING_ACTIVE_ALPHA)
+                .setDuration(140L)
+                .start()
+            if (autoDimDelayMs > 0L) {
+                uiHandler.postDelayed(dimFloatingButtonRunnable, autoDimDelayMs)
+            }
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun installDraggableClick(target: View, onClick: () -> Unit) {
         var downRawX = 0f
@@ -370,6 +451,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         target.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    wakeFloatingButton(autoDimDelayMs = 0L)
                     downRawX = event.rawX
                     downRawY = event.rawY
                     startTx = v.translationX
@@ -390,9 +472,14 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                     true
                 }
                 MotionEvent.ACTION_UP -> {
+                    wakeFloatingButton()
                     if (!dragging) {
                         onClick()
                     }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    wakeFloatingButton()
                     true
                 }
                 else -> false
@@ -524,9 +611,9 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                 }
                 runCatching {
                     getSystemService(DownloadManager::class.java).enqueue(req)
-                    Toast.makeText(this, "开始下载：$filename", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, HostStrings.t("download_started", filename), Toast.LENGTH_SHORT).show()
                 }.onFailure {
-                    Toast.makeText(this, "下载失败：${it.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, HostStrings.t("download_failed_toast", it.message ?: ""), Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -554,7 +641,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                 progressBar.visibility = View.VISIBLE
                 errorScroll.visibility = View.GONE
                 retryButton.visibility = View.GONE
-                statusSubtitle.text = snap.message.ifBlank { "正在启动本地引擎…" }
+                statusSubtitle.text = snap.message.ifBlank { HostStrings.t("starting_engine") }
             }
             ServerPhase.READY -> {
                 overlayView.visibility = View.GONE
@@ -662,12 +749,11 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     }
 
     private fun confirmAndClaimPairing(target: ParsedQrTarget.PairDevice) {
-        val progress = AlertDialog.Builder(this)
-            .setTitle("正在配对设备")
-            .setMessage("正在连接 ${target.baseUrl} 验证一次性配对码…")
-            .setCancelable(false)
-            .show()
-
+        val progress = DfSheetDialog.showProgress(
+            activity = this,
+            title = "正在配对设备",
+            message = "正在连接 ${target.baseUrl} 验证一次性配对码…",
+        )
         val installId = hostPrefs.getOrCreateInstallId()
         ioExecutor.execute {
             val result = PairingClient.claim(
@@ -677,14 +763,18 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             )
             runOnUiThread {
                 progress.dismiss()
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 result.onFailure { err ->
                     hapticsManager.playEvent("check-fail")
-                    AlertDialog.Builder(this)
-                        .setTitle("扫码配对失败")
-                        .setMessage("目标服务器：${target.baseUrl}\n\n原因：${err.message ?: "未知错误"}")
-                        .setPositiveButton("重新扫码") { _, _ -> launchQrScanner() }
-                        .setNegativeButton("关闭", null)
-                        .show()
+                    DfSheetDialog.showConfirm(
+                        activity = this,
+                        title = "扫码配对失败",
+                        message = "目标服务器：${target.baseUrl}\n\n原因：${err.message ?: HostStrings.t("unknown_error")}",
+                        positiveText = "重新扫码",
+                        onPositive = { launchQrScanner() },
+                        negativeText = HostStrings.t("close"),
+                        danger = true,
+                    )
                 }.onSuccess { outcome ->
                     hapticsManager.playEvent("check-pass")
                     hostPrefs.savePairedNode(
@@ -702,18 +792,21 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                         }
                         append("\n\n你可以立即切换连入该服务器游玩，或仅保存为配对节点留在本机引擎。")
                     }
-                    AlertDialog.Builder(this)
-                        .setTitle("配对成功")
-                        .setMessage(note)
-                        .setPositiveButton("立即连接游玩") { _, _ ->
+                    DfSheetDialog.showConfirm(
+                        activity = this,
+                        title = "配对成功",
+                        message = note,
+                        positiveText = "立即连接游玩",
+                        onPositive = {
                             hostPrefs.isRemoteMode = true
                             hostPrefs.remoteUrl = outcome.baseUrl
                             openRemoteServer(outcome.baseUrl, forceInjectToken = true)
-                        }
-                        .setNegativeButton("仅保存节点（留在本机）") { _, _ ->
+                        },
+                        negativeText = "仅保存节点",
+                        onNegative = {
                             Toast.makeText(this, "已保存配对节点：${outcome.origin}", Toast.LENGTH_SHORT).show()
-                        }
-                        .show()
+                        },
+                    )
                 }
             }
         }
@@ -726,16 +819,18 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             if (target.hasSeatToken) append("\n包含专属席位接管凭证")
             append("\n\n是否切换到该远程服务器并进入入座页面？")
         }
-        AlertDialog.Builder(this)
-            .setTitle("加入远程对局")
-            .setMessage(desc)
-            .setPositiveButton("立即进入") { _, _ ->
+        DfSheetDialog.showConfirm(
+            activity = this,
+            title = "加入远程对局",
+            message = desc,
+            positiveText = "立即进入",
+            onPositive = {
                 hostPrefs.isRemoteMode = true
                 hostPrefs.remoteUrl = target.baseUrl
                 openRemoteServer(target.fullUrl)
-            }
-            .setNegativeButton("取消", null)
-            .show()
+            },
+            negativeText = HostStrings.t("cancel"),
+        )
     }
 
     private fun openPeerRoomOnLocalEngine(target: ParsedQrTarget.PeerRoom) {
@@ -753,29 +848,33 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     }
 
     private fun confirmSwitchRemoteServer(target: ParsedQrTarget.RemoteServer) {
-        AlertDialog.Builder(this)
-            .setTitle("连接到服务器")
-            .setMessage("识别到地址：\n${target.fullUrl}\n\n是否以远程模式打开？")
-            .setPositiveButton("连接") { _, _ ->
+        DfSheetDialog.showConfirm(
+            activity = this,
+            title = "连接到服务器",
+            message = "识别到地址：\n${target.fullUrl}\n\n是否以远程模式打开？",
+            positiveText = HostStrings.t("remote_connect"),
+            onPositive = {
                 hostPrefs.isRemoteMode = true
                 hostPrefs.remoteUrl = target.baseUrl
                 openRemoteServer(target.fullUrl)
-            }
-            .setNegativeButton("取消", null)
-            .show()
+            },
+            negativeText = HostStrings.t("cancel"),
+        )
     }
 
     private fun showUnknownQrDialog(raw: String) {
-        AlertDialog.Builder(this)
-            .setTitle("未识别为 DiceFrame 链接")
-            .setMessage(raw)
-            .setPositiveButton("复制内容") { _, _ ->
+        DfSheetDialog.showTextViewer(
+            activity = this,
+            title = "未识别为 DiceFrame 链接",
+            content = raw,
+            monospace = false,
+            actionText = "复制内容",
+            onAction = {
                 val cm = getSystemService(ClipboardManager::class.java)
                 cm.setPrimaryClip(ClipData.newPlainText("diceframe-qr", raw))
-                Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("关闭", null)
-            .show()
+                Toast.makeText(this, HostStrings.t("copied"), Toast.LENGTH_SHORT).show()
+            },
+        )
     }
 
     private fun parsedTypeName(parsed: ParsedQrTarget?): String = when (parsed) {
@@ -787,126 +886,195 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         null -> "none"
     }
 
-    // --- Host Options, HD Haptics Preview & WebView Diagnostics ---
+    // --- Control Center Sheet ---
 
-    private fun showHostOptionsDialog() {
-        val modeLabel = if (hostPrefs.isRemoteMode) {
-            "远程模式 (${hostPrefs.remoteUrl})"
+    private fun showControlCenter() {
+        val subtitle = if (hostPrefs.isRemoteMode) {
+            HostStrings.t("cc_sub_remote", hostPrefs.remoteUrl)
         } else {
-            "本机全量引擎 v${BuildConfig.VERSION_NAME}"
+            val snap = ServerStateBus.current
+            HostStrings.t("cc_sub_local", BuildConfig.VERSION_NAME, snap.url.ifBlank { HostStrings.t("cc_starting") })
         }
-        val items = arrayOf(
-            "扫一扫（配对 / 加入对局）",
-            "触觉反馈（HD 震动试震与开关）",
-            "检查 App 更新（覆盖升级）",
-            "切换到本机全量引擎",
-            "连接到远程 DiceFrame 服务器…",
-            "管理已配对服务器",
-            "WebView 内核与宿主信息",
-            "重置回内置前端（清除热更与缓存）",
-            "重新加载当前页面",
-            "重启本机引擎",
-            "查看 Python 引擎日志",
+        val foundUpdate = availableRelease
+        val hasNew = foundUpdate != null && foundUpdate.versionCode > BuildConfig.VERSION_CODE
+        val updateBadge = if (hasNew) {
+            HostStrings.t("cc_update_badge_new")
+        } else {
+            "v${BuildConfig.VERSION_NAME}"
+        }
+
+        val primaryCards = listOf(
+            DfSheetDialog.ActionItem(
+                title = "扫一扫 · 配对 / 加入对局",
+                subtitle = "识别电脑配对码、联机邀请码、P2P 房间码或相册截图",
+                badge = "QR",
+                accent = true,
+            ) { launchQrScanner() },
+            DfSheetDialog.ActionItem(
+                title = HostStrings.t("cc_handoff_title"),
+                subtitle = HostStrings.t("cc_handoff_sub"),
+                badge = HostStrings.t("cc_handoff_badge"),
+            ) { openHandoffSyncDialog() },
+            DfSheetDialog.ActionItem(
+                title = HostStrings.t("cc_update_title"),
+                subtitle = if (hasNew && foundUpdate != null) {
+                    HostStrings.t("cc_update_sub_new", foundUpdate.versionName)
+                } else {
+                    HostStrings.t("cc_update_sub_default")
+                },
+                badge = updateBadge,
+                accent = hasNew,
+            ) { checkForApkUpdate(silent = false) },
         )
-        AlertDialog.Builder(this)
-            .setTitle(modeLabel)
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> launchQrScanner()
-                    1 -> showHapticsTestDialog()
-                    2 -> checkForApkUpdate()
-                    3 -> {
-                        hostPrefs.isRemoteMode = false
-                        loadedOrigin = ""
-                        ServerStateBus.subscribe(stateListener)
-                        DiceFrameService.start(this)
-                    }
-                    4 -> promptRemoteUrlDialog()
-                    5 -> showPairedNodesDialog()
-                    6 -> showWebViewHealthDialog()
-                    7 -> confirmResetUiBundle()
-                    8 -> webView.reload()
-                    9 -> {
-                        hostPrefs.isRemoteMode = false
-                        loadedOrigin = ""
-                        ServerStateBus.subscribe(stateListener)
-                        DiceFrameService.restart(this)
-                    }
-                    10 -> showPythonLogsDialog()
+
+        val quickTiles = listOf(
+            DfSheetDialog.TileItem(
+                title = if (hostPrefs.isRemoteMode) HostStrings.t("cc_tile_back_local") else HostStrings.t("cc_tile_remote"),
+                subtitle = if (hostPrefs.isRemoteMode) HostStrings.t("cc_tile_back_local_sub") else HostStrings.t("cc_tile_remote_sub"),
+            ) {
+                if (hostPrefs.isRemoteMode) {
+                    hostPrefs.isRemoteMode = false
+                    loadedOrigin = ""
+                    ServerStateBus.subscribe(stateListener)
+                    DiceFrameService.start(this)
+                } else {
+                    promptRemoteUrlDialog()
                 }
-            }
-            .show()
+            },
+            DfSheetDialog.TileItem(
+                title = "HD 触觉反馈",
+                subtitle = if (hapticsManager.isEnabled) "${hapticsManager.tier.wireValue} · 已开" else "已关闭 · 点此试震",
+            ) { showHapticsTestSheet() },
+            DfSheetDialog.TileItem(
+                title = "已配对服务器",
+                subtitle = "共 ${hostPrefs.listPairedNodes().size} 台 · 一键连接",
+            ) { showPairedNodesSheet() },
+            DfSheetDialog.TileItem(
+                title = "WebView 体检",
+                subtitle = if (webViewHealth.chromeMajor > 0) "Chrome ${webViewHealth.chromeMajor} · ${webViewHealth.status.wireValue}" else "查看宿主诊断",
+            ) { showWebViewHealthDialog() },
+            DfSheetDialog.TileItem(
+                title = HostStrings.t("cc_tile_reload"),
+                subtitle = HostStrings.t("cc_tile_reload_sub"),
+            ) { webView.reload() },
+            DfSheetDialog.TileItem(
+                title = HostStrings.t("cc_tile_restart"),
+                subtitle = HostStrings.t("cc_tile_restart_sub"),
+            ) {
+                hostPrefs.isRemoteMode = false
+                loadedOrigin = ""
+                ServerStateBus.subscribe(stateListener)
+                DiceFrameService.restart(this)
+            },
+            DfSheetDialog.TileItem(
+                title = HostStrings.t("cc_tile_reset_ui"),
+                subtitle = HostStrings.t("cc_tile_reset_ui_sub"),
+            ) { confirmResetUiBundle() },
+        )
+
+        val logRow = DfSheetDialog.ActionItem(
+            title = HostStrings.t("cc_logs_title"),
+            subtitle = HostStrings.t("cc_logs_sub"),
+            badge = HostStrings.t("cc_logs_badge"),
+        ) { showPythonLogsDialog() }
+
+        DfSheetDialog.showControlCenter(
+            activity = this,
+            title = HostStrings.t("cc_title"),
+            subtitle = subtitle,
+            primaryCards = primaryCards,
+            quickTiles = quickTiles,
+            secondaryRow = logRow,
+        )
     }
 
-    private fun showHapticsTestDialog() {
+    private fun showHapticsTestSheet() {
         val tierLabel = when (hapticsManager.tier) {
             HapticsTier.HD_PRIMITIVES -> "Tier 1 · HD 硬件原语（线性马达）"
             HapticsTier.AMPLITUDE_WAVEFORM -> "Tier 2 · 振幅渐变波形"
             HapticsTier.BASIC_DURATION -> "Tier 3 · 基础时长节奏"
             HapticsTier.NONE -> "当前设备无可用振动器"
         }
-        val toggleLabel = if (hapticsManager.isEnabled) "当前状态：已开启（点击关闭）" else "当前状态：已关闭（点击开启）"
-        val entries = mutableListOf(toggleLabel)
-        entries.addAll(HapticsManager.PREVIEW_CATALOG.map { "试震 · ${it.label}" })
-
-        AlertDialog.Builder(this)
-            .setTitle("触觉反馈 · $tierLabel")
-            .setItems(entries.toTypedArray()) { _, idx ->
-                if (idx == 0) {
-                    val next = !hapticsManager.isEnabled
-                    hapticsManager.setEnabled(next)
-                    if (next) hapticsManager.playEvent("submit", force = true)
-                    Toast.makeText(this, if (next) "已开启触觉反馈" else "已关闭触觉反馈", Toast.LENGTH_SHORT).show()
-                } else {
-                    val item = HapticsManager.PREVIEW_CATALOG[idx - 1]
-                    val ok = hapticsManager.playEvent(item.id, force = true)
-                    if (!ok) {
+        val items = mutableListOf(
+            DfSheetDialog.ActionItem(
+                title = if (hapticsManager.isEnabled) "触觉反馈总开关：已开启" else "触觉反馈总开关：已关闭",
+                subtitle = "点击切换总开关状态（下方试震随时可体验）",
+                badge = if (hapticsManager.isEnabled) "ON" else "OFF",
+                accent = hapticsManager.isEnabled,
+            ) {
+                val next = !hapticsManager.isEnabled
+                hapticsManager.setEnabled(next)
+                if (next) hapticsManager.playEvent("submit", force = true)
+                Toast.makeText(this, if (next) "已开启触觉反馈" else "已关闭触觉反馈", Toast.LENGTH_SHORT).show()
+                showHapticsTestSheet()
+            }
+        )
+        for (item in HapticsManager.PREVIEW_CATALOG) {
+            items.add(
+                DfSheetDialog.ActionItem(
+                    title = item.label,
+                    subtitle = "点击试震 · ${item.id}",
+                    badge = "试震",
+                ) {
+                    if (!hapticsManager.playEvent(item.id, force = true)) {
                         Toast.makeText(this, "当前设备无法触发震动", Toast.LENGTH_SHORT).show()
                     }
-                    // Re-open so user can rapidly compare multiple rumble patterns
-                    showHapticsTestDialog()
+                    showHapticsTestSheet()
                 }
-            }
-            .setNegativeButton("关闭", null)
-            .show()
+            )
+        }
+        DfSheetDialog.showActionSheet(
+            activity = this,
+            title = "HD 触觉反馈试震",
+            subtitle = tierLabel,
+            items = items,
+        )
     }
 
-    private fun showPairedNodesDialog() {
+    private fun showPairedNodesSheet() {
         val nodes = hostPrefs.listPairedNodes()
         if (nodes.isEmpty()) {
-            AlertDialog.Builder(this)
-                .setTitle("已配对服务器")
-                .setMessage("暂无已配对的 DiceFrame 服务器。\n\n可在 PC/服务端设置页生成配对二维码后点击「扫一扫」完成免密配对。")
-                .setPositiveButton("去扫一扫") { _, _ -> launchQrScanner() }
-                .setNegativeButton("关闭", null)
-                .show()
+            DfSheetDialog.showConfirm(
+                activity = this,
+                title = "已配对服务器",
+                message = "暂无已配对的 DiceFrame 服务器。\n\n可在 PC/服务端设置页生成配对二维码后点击「扫一扫」完成免密配对。",
+                positiveText = "去扫一扫",
+                onPositive = { launchQrScanner() },
+                negativeText = HostStrings.t("close"),
+            )
             return
         }
-        val labels = nodes.map { it.baseUrl }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("已配对服务器（点击操作）")
-            .setItems(labels) { _, which ->
-                val node = nodes[which]
-                AlertDialog.Builder(this)
-                    .setTitle(node.baseUrl)
-                    .setItems(arrayOf("连接此服务器游玩", "移除此配对记录")) { _, action ->
-                        when (action) {
-                            0 -> {
-                                hostPrefs.isRemoteMode = true
-                                hostPrefs.remoteUrl = node.baseUrl
-                                openRemoteServer(node.baseUrl, forceInjectToken = true)
-                            }
-                            1 -> {
-                                hostPrefs.removePairedNode(node.origin)
-                                Toast.makeText(this, "已移除 ${node.origin}", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
-                    .show()
+        val items = nodes.map { node ->
+            DfSheetDialog.ActionItem(
+                title = node.baseUrl,
+                subtitle = "点击连接游玩或移除配对凭据",
+                badge = "已配对",
+            ) {
+                DfSheetDialog.showConfirm(
+                    activity = this,
+                    title = node.baseUrl,
+                    message = "选择对此已配对服务器执行的操作：",
+                    positiveText = "连接游玩",
+                    onPositive = {
+                        hostPrefs.isRemoteMode = true
+                        hostPrefs.remoteUrl = node.baseUrl
+                        openRemoteServer(node.baseUrl, forceInjectToken = true)
+                    },
+                    neutralText = "移除配对",
+                    onNeutral = {
+                        hostPrefs.removePairedNode(node.origin)
+                        Toast.makeText(this, "已移除 ${node.origin}", Toast.LENGTH_SHORT).show()
+                    },
+                    negativeText = HostStrings.t("cancel"),
+                )
             }
-            .setPositiveButton("新增扫码配对") { _, _ -> launchQrScanner() }
-            .setNegativeButton("关闭", null)
-            .show()
+        }
+        DfSheetDialog.showActionSheet(
+            activity = this,
+            title = "已配对服务器",
+            subtitle = "设备令牌按精确 Origin 隔离保存",
+            items = items,
+        )
     }
 
     private fun maybeWarnOutdatedWebView() {
@@ -915,20 +1083,20 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         if (marker.isNotBlank() && hostPrefs.lastWarnedWebViewVersion == marker) return
         hostPrefs.lastWarnedWebViewVersion = marker
 
-        AlertDialog.Builder(this)
-            .setTitle("检测到系统 WebView 内核较旧")
-            .setMessage(
-                "当前系统 WebView 版本为 ${webViewHealth.versionName.ifBlank { "未知" }}（Chromium ${webViewHealth.chromeMajor}）。\n\n" +
-                    "低于 Chromium 111 时，部分现代界面样式（Tailwind v4 配色/边框）可能显示异常。\n" +
-                    "建议前往应用商店更新「Android System WebView / 系统 WebView」以获得最佳体验。"
-            )
-            .setPositiveButton("前往商店更新") { _, _ ->
+        DfSheetDialog.showConfirm(
+            activity = this,
+            title = "检测到系统 WebView 内核较旧",
+            message = "当前系统 WebView 版本为 ${webViewHealth.versionName.ifBlank { "未知" }}（Chromium ${webViewHealth.chromeMajor}）。\n\n" +
+                "低于 Chromium 111 时，部分现代界面样式（Tailwind v4 配色/边框）可能显示异常。\n" +
+                "建议前往应用商店更新「Android System WebView / 系统 WebView」以获得最佳体验。",
+            positiveText = "前往商店更新",
+            onPositive = {
                 if (!WebViewHealthChecker.openWebViewStorePage(this, webViewHealth.packageName)) {
                     Toast.makeText(this, "未能自动打开应用商店，请在商店搜索 WebView 更新", Toast.LENGTH_LONG).show()
                 }
-            }
-            .setNegativeButton("先继续使用", null)
-            .show()
+            },
+            negativeText = "先继续使用",
+        )
     }
 
     private fun showWebViewHealthDialog() {
@@ -951,110 +1119,174 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             append("震动档位：${hapticsManager.tier.wireValue}\n")
             append("已启用能力：${info.optJSONArray("capabilities")}")
         }
-        AlertDialog.Builder(this)
-            .setTitle("宿主与 WebView 诊断")
-            .setMessage(msg)
-            .setPositiveButton("更新系统 WebView") { _, _ ->
-                WebViewHealthChecker.openWebViewStorePage(this, webViewHealth.packageName)
-            }
-            .setNeutralButton("复制信息") { _, _ ->
+        DfSheetDialog.showTextViewer(
+            activity = this,
+            title = "宿主与 WebView 诊断",
+            content = msg,
+            monospace = true,
+            actionText = "复制信息",
+            onAction = {
                 val cm = getSystemService(ClipboardManager::class.java)
                 cm.setPrimaryClip(ClipData.newPlainText("diceframe-host-info", msg))
-                Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("关闭", null)
-            .show()
+                Toast.makeText(this, HostStrings.t("copied"), Toast.LENGTH_SHORT).show()
+            },
+        )
     }
 
-    private fun checkForApkUpdate() {
-        val checkingDialog = AlertDialog.Builder(this)
-            .setTitle("检查 App 更新")
-            .setMessage("正在连接更新通道（${BuildConfig.UPDATE_REPO}）…")
-            .setCancelable(false)
-            .show()
+    private fun openHandoffSyncDialog() {
+        HandoffSyncDialog(this, ioExecutor) {
+            if (!hostPrefs.isRemoteMode) {
+                webView.reload()
+            }
+        }.show()
+    }
+
+    // ---- Automatic & Manual APK Updates ----
+
+    private fun scheduleSilentUpdateCheck() {
+        val lastCheck = legacyPrefs.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L)
+        val now = System.currentTimeMillis()
+        if (now - lastCheck < AUTO_UPDATE_COOLDOWN_MS) {
+            return
+        }
+        checkForApkUpdate(silent = true)
+    }
+
+    private fun checkForApkUpdate(silent: Boolean) {
+        val progress = if (!silent) {
+            DfSheetDialog.showProgress(
+                activity = this,
+                title = HostStrings.t("cc_update_title"),
+                message = HostStrings.t("upd_checking_msg", BuildConfig.UPDATE_REPO),
+            )
+        } else {
+            null
+        }
 
         ioExecutor.execute {
             val result = AppUpdater.checkLatestRelease()
             runOnUiThread {
-                checkingDialog.dismiss()
+                progress?.dismiss()
+                if (isFinishing || isDestroyed) return@runOnUiThread
+
                 result.onFailure { err ->
-                    AlertDialog.Builder(this)
-                        .setTitle("检查更新失败")
-                        .setMessage("当前版本：${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})\n\n原因：${err.message}")
-                        .setPositiveButton("确定", null)
-                        .show()
+                    if (!silent) {
+                        DfSheetDialog.showConfirm(
+                            activity = this,
+                            title = HostStrings.t("upd_check_failed"),
+                            message = HostStrings.t(
+                                "upd_check_failed_body",
+                                BuildConfig.VERSION_NAME,
+                                BuildConfig.VERSION_CODE,
+                                err.message ?: HostStrings.t("unknown_error"),
+                            ),
+                            positiveText = HostStrings.t("ok"),
+                        )
+                    }
                 }.onSuccess { rel ->
+                    legacyPrefs.edit().putLong(KEY_LAST_UPDATE_CHECK_MS, System.currentTimeMillis()).apply()
                     if (rel.versionCode <= BuildConfig.VERSION_CODE) {
-                        AlertDialog.Builder(this)
-                            .setTitle("已是最新版本")
-                            .setMessage("当前版本：${BuildConfig.VERSION_NAME}\n最新线上版本：${rel.versionName}")
-                            .setPositiveButton("确定", null)
-                            .show()
-                    } else {
-                        val sizeMb = if (rel.sizeBytes > 0) String.format("%.1f MB", rel.sizeBytes / 1048576.0) else "未知大小"
-                        val msg = buildString {
-                            append("当前版本：${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})\n")
-                            append("发现新版：${rel.versionName} (code ${rel.versionCode})\n")
-                            if (rel.coreVersion.isNotBlank()) append("内置核心：v${rel.coreVersion}\n")
-                            append("包体大小：$sizeMb\n")
-                            if (rel.notes.isNotBlank()) append("\n更新说明：\n${rel.notes}")
-                            append("\n\n支持直接覆盖升级，本地存档与配置将完整保留。")
+                        availableRelease = null
+                        floatingUpdateDot.visibility = View.GONE
+                        if (!silent) {
+                            DfSheetDialog.showConfirm(
+                                activity = this,
+                                title = HostStrings.t("upd_latest_title"),
+                                message = HostStrings.t("upd_latest_body", BuildConfig.VERSION_NAME, rel.versionName),
+                                positiveText = HostStrings.t("ok"),
+                            )
                         }
-                        AlertDialog.Builder(this)
-                            .setTitle("发现新版本")
-                            .setMessage(msg)
-                            .setPositiveButton("下载并安装") { _, _ -> downloadAndInstallApk(rel) }
-                            .setNegativeButton("暂不更新", null)
-                            .show()
+                    } else {
+                        availableRelease = rel
+                        floatingUpdateDot.visibility = View.VISIBLE
+                        val skippedCode = legacyPrefs.getInt(KEY_SKIPPED_VERSION_CODE, 0)
+                        if (silent && skippedCode == rel.versionCode) {
+                            return@onSuccess
+                        }
+                        showReleaseAvailableDialog(rel, allowSkip = silent)
                     }
                 }
             }
         }
     }
 
-    private fun downloadAndInstallApk(release: AndroidReleaseInfo) {
-        val progressText = TextView(this).apply {
-            text = "正在连接镜像下载…"
-            setPadding(dp(24), dp(16), dp(24), dp(8))
+    private fun showReleaseAvailableDialog(rel: AndroidReleaseInfo, allowSkip: Boolean) {
+        val sizeMb = if (rel.sizeBytes > 0) String.format("%.1f MB", rel.sizeBytes / 1048576.0) else HostStrings.t("upd_size_unknown")
+        val msg = buildString {
+            append(HostStrings.t("upd_found_body_base", BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, rel.versionName, rel.versionCode))
+            if (rel.coreVersion.isNotBlank()) append(HostStrings.t("upd_core_line", rel.coreVersion))
+            append(HostStrings.t("upd_size_line", sizeMb))
+            if (rel.notes.isNotBlank()) append(HostStrings.t("upd_notes_header", rel.notes))
+            append(HostStrings.t("upd_preserve_note"))
         }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("下载 ${release.versionName}")
-            .setView(progressText)
-            .setCancelable(false)
-            .show()
+        DfSheetDialog.showConfirm(
+            activity = this,
+            title = HostStrings.t("upd_found_title", rel.versionName),
+            message = msg,
+            positiveText = HostStrings.t("upd_install_now"),
+            onPositive = { downloadAndInstallApk(rel) },
+            neutralText = if (allowSkip) HostStrings.t("upd_skip_version") else null,
+            onNeutral = if (allowSkip) {
+                {
+                    legacyPrefs.edit().putInt(KEY_SKIPPED_VERSION_CODE, rel.versionCode).apply()
+                    Toast.makeText(this, HostStrings.t("upd_skipped_toast", rel.versionName), Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                null
+            },
+            negativeText = HostStrings.t("upd_later"),
+        )
+    }
+
+    private fun downloadAndInstallApk(release: AndroidReleaseInfo) {
+        val progress = DfSheetDialog.showProgress(
+            activity = this,
+            title = HostStrings.t("upd_dl_title", release.versionName),
+            message = HostStrings.t("upd_dl_connecting"),
+            determinate = true,
+        )
 
         ioExecutor.execute {
             val result = AppUpdater.downloadAndVerifyApk(this, release) { done, total ->
-                val text = if (total > 0) {
-                    val pct = (done * 100 / total).coerceIn(0, 100)
-                    String.format("已下载 %.1f / %.1f MB (%d%%)", done / 1048576.0, total / 1048576.0, pct)
-                } else {
-                    String.format("已下载 %.1f MB…", done / 1048576.0)
+                runOnUiThread {
+                    if (total > 0) {
+                        val pct = (done * 100 / total).coerceIn(0, 100).toInt()
+                        progress.setPercent(pct)
+                        progress.updateMessage(
+                            HostStrings.t("upd_dl_progress", done / 1048576.0, total / 1048576.0, pct)
+                        )
+                    } else {
+                        progress.updateMessage(HostStrings.t("upd_dl_progress_indet", done / 1048576.0))
+                    }
                 }
-                runOnUiThread { progressText.text = text }
             }
             runOnUiThread {
-                dialog.dismiss()
+                progress.dismiss()
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 result.onFailure { err ->
-                    AlertDialog.Builder(this)
-                        .setTitle("下载失败")
-                        .setMessage(err.message ?: "未知错误")
-                        .setPositiveButton("在浏览器打开下载页") { _, _ ->
+                    DfSheetDialog.showConfirm(
+                        activity = this,
+                        title = HostStrings.t("upd_dl_failed_title"),
+                        message = err.message ?: HostStrings.t("unknown_error"),
+                        positiveText = HostStrings.t("upd_open_browser"),
+                        onPositive = {
                             runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(release.releasePageUrl))) }
-                        }
-                        .setNegativeButton("取消", null)
-                        .show()
+                        },
+                        negativeText = HostStrings.t("cancel"),
+                        danger = true,
+                    )
                 }.onSuccess { apkFile ->
                     if (!AppUpdater.canRequestInstallPackages(this)) {
                         pendingInstallApk = apkFile
-                        AlertDialog.Builder(this)
-                            .setTitle("需要允许安装应用")
-                            .setMessage("校验通过！请在系统设置中允许 DiceFrame 安装更新包，返回后将自动继续覆盖升级。")
-                            .setPositiveButton("去开启") { _, _ ->
-                                AppUpdater.openInstallPermissionSettings(this)
-                            }
-                            .setNegativeButton("取消") { _, _ -> pendingInstallApk = null }
-                            .show()
+                        DfSheetDialog.showConfirm(
+                            activity = this,
+                            title = HostStrings.t("upd_perm_title"),
+                            message = HostStrings.t("upd_perm_body"),
+                            positiveText = HostStrings.t("upd_perm_open"),
+                            onPositive = { AppUpdater.openInstallPermissionSettings(this) },
+                            negativeText = HostStrings.t("cancel"),
+                            onNegative = { pendingInstallApk = null },
+                        )
                     } else {
                         AppUpdater.launchApkInstaller(this, apkFile)
                     }
@@ -1064,10 +1296,12 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     }
 
     private fun confirmResetUiBundle() {
-        AlertDialog.Builder(this)
-            .setTitle("重置回内置前端")
-            .setMessage("将清除外部下载的前端热更新包指向与 WebView 缓存，恢复到随 APK 内置的界面（不影响任何游戏存档与配置）。")
-            .setPositiveButton("立即重置") { _, _ ->
+        DfSheetDialog.showConfirm(
+            activity = this,
+            title = HostStrings.t("reset_ui_title"),
+            message = HostStrings.t("reset_ui_body"),
+            positiveText = HostStrings.t("reset_ui_confirm"),
+            onPositive = {
                 DiceFrameService.resetUiBundle(this)
                 webView.clearCache(true)
                 loadedOrigin = ""
@@ -1076,58 +1310,56 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                 } else {
                     DiceFrameService.restart(this)
                 }
-                Toast.makeText(this, "已重置回内置前端，正在重载…", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("取消", null)
-            .show()
+                Toast.makeText(this, HostStrings.t("reset_ui_toast"), Toast.LENGTH_SHORT).show()
+            },
+            negativeText = HostStrings.t("cancel"),
+            danger = true,
+        )
     }
 
     private fun promptRemoteUrlDialog() {
-        val input = EditText(this).apply {
-            hint = "例如 http://192.168.1.10:18000 或 https://your-host"
-            setText(hostPrefs.remoteUrl)
-            setSingleLine(true)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("连接远程 DiceFrame 服务器")
-            .setView(input)
-            .setPositiveButton("连接") { _, _ ->
-                val raw = input.text.toString().trim()
-                val normalized = OriginGuard.normalizeBaseUrl(raw)
-                if (normalized == null) {
-                    Toast.makeText(this, "请输入有效的 http:// 或 https:// 服务器地址", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                hostPrefs.isRemoteMode = true
-                hostPrefs.remoteUrl = normalized
-                openRemoteServer(normalized)
+        DfSheetDialog.showFormSheet(
+            activity = this,
+            title = HostStrings.t("remote_title"),
+            subtitle = HostStrings.t("remote_sub"),
+            fields = listOf(
+                DfSheetDialog.FormField(
+                    key = "url",
+                    label = HostStrings.t("remote_url_label"),
+                    hint = HostStrings.t("remote_url_hint"),
+                    initialValue = hostPrefs.remoteUrl,
+                ),
+            ),
+            submitText = HostStrings.t("remote_connect"),
+        ) { values, _ ->
+            val raw = values["url"].orEmpty().trim()
+            val normalized = OriginGuard.normalizeBaseUrl(raw)
+            if (normalized == null) {
+                Toast.makeText(this, HostStrings.t("remote_url_empty"), Toast.LENGTH_SHORT).show()
+                return@showFormSheet
             }
-            .setNeutralButton("扫码配对") { _, _ -> launchQrScanner() }
-            .setNegativeButton("取消", null)
-            .show()
+            hostPrefs.isRemoteMode = true
+            hostPrefs.remoteUrl = normalized
+            openRemoteServer(normalized)
+        }
     }
 
     private fun showPythonLogsDialog() {
         val logs = runCatching { DiceFrameService.fetchRecentLogs(200) }
-            .getOrDefault("(Python 引擎尚未启动)")
-            .ifBlank { "(暂无日志)" }
-        val tv = TextView(this).apply {
-            text = logs
-            textSize = 11f
-            setTextIsSelectable(true)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-        }
-        val scroll = ScrollView(this).apply { addView(tv) }
-        AlertDialog.Builder(this)
-            .setTitle("DiceFrame Python 日志")
-            .setView(scroll)
-            .setPositiveButton("复制日志") { _, _ ->
+            .getOrDefault(HostStrings.t("logs_not_started"))
+            .ifBlank { HostStrings.t("logs_empty") }
+        DfSheetDialog.showTextViewer(
+            activity = this,
+            title = HostStrings.t("logs_title"),
+            content = logs,
+            monospace = true,
+            actionText = HostStrings.t("logs_copy"),
+            onAction = {
                 val cm = getSystemService(ClipboardManager::class.java)
                 cm.setPrimaryClip(ClipData.newPlainText("diceframe-logs", logs))
-                Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("关闭", null)
-            .show()
+                Toast.makeText(this, HostStrings.t("copied"), Toast.LENGTH_SHORT).show()
+            },
+        )
     }
 
     private fun requestOptionalNotificationPermission() {
@@ -1143,4 +1375,14 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    companion object {
+        private const val PREFS_NAME = "diceframe_android_prefs"
+        private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
+        private const val KEY_SKIPPED_VERSION_CODE = "skipped_version_code"
+        private const val AUTO_UPDATE_COOLDOWN_MS = 12L * 60L * 60L * 1000L
+        private const val FLOATING_IDLE_ALPHA = 0.28f
+        private const val FLOATING_ACTIVE_ALPHA = 0.95f
+        private const val FLOATING_IDLE_DELAY_MS = 3000L
+    }
 }

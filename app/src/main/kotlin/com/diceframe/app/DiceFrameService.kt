@@ -27,6 +27,7 @@ class DiceFrameService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        HostStrings.init(applicationContext)
         ensureNotificationChannel()
     }
 
@@ -55,7 +56,7 @@ class DiceFrameService : Service() {
     override fun onDestroy() {
         runCatching { stopPythonServer() }
         worker.shutdownNow()
-        ServerStateBus.update(ServerSnapshot(phase = ServerPhase.STOPPED, message = "本地引擎已停止"))
+        ServerStateBus.update(ServerSnapshot(phase = ServerPhase.STOPPED, message = HostStrings.t("engine_stopped")))
         super.onDestroy()
     }
 
@@ -70,7 +71,7 @@ class DiceFrameService : Service() {
 
         try {
             ServerStateBus.update(
-                ServerSnapshot(phase = ServerPhase.EXTRACTING, message = "正在校验 DiceFrame 资源…")
+                ServerSnapshot(phase = ServerPhase.EXTRACTING, message = HostStrings.t("verifying_assets"))
             )
             val appRoot = AssetExtractor.ensureExtracted(applicationContext) { progress ->
                 ServerStateBus.update(
@@ -80,7 +81,7 @@ class DiceFrameService : Service() {
             val dataDir = dataDirFor(applicationContext)
 
             ServerStateBus.update(
-                ServerSnapshot(phase = ServerPhase.STARTING, message = "正在启动本地 Python 引擎…")
+                ServerSnapshot(phase = ServerPhase.STARTING, message = HostStrings.t("starting_python"))
             )
             val py = Python.getInstance()
             val mod = py.getModule("android_server")
@@ -111,7 +112,7 @@ class DiceFrameService : Service() {
                     url = url,
                     bootstrapUrl = bootstrapUrl,
                     version = version,
-                    message = "引擎就绪 ($version)",
+                    message = HostStrings.t("engine_ready", version),
                 )
             )
             updateNotification(getString(R.string.notif_text_ready, url))
@@ -127,18 +128,18 @@ class DiceFrameService : Service() {
             ServerStateBus.update(
                 ServerSnapshot(
                     phase = ServerPhase.ERROR,
-                    message = "本地引擎启动失败：${t.message ?: t.javaClass.simpleName}",
+                    message = HostStrings.t("engine_failed", t.message ?: t.javaClass.simpleName),
                     errorDetail = detail,
                 )
             )
-            updateNotification("本地引擎启动失败")
+            updateNotification(HostStrings.t("engine_failed_short"))
         }
     }
 
     private fun stopEmbeddedAsync() {
         worker.execute {
             runCatching { stopPythonServer() }
-            ServerStateBus.update(ServerSnapshot(phase = ServerPhase.STOPPED, message = "本地引擎已停止"))
+            ServerStateBus.update(ServerSnapshot(phase = ServerPhase.STOPPED, message = HostStrings.t("engine_stopped")))
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -231,6 +232,17 @@ class DiceFrameService : Service() {
         fun mintBootstrapUrl(): String {
             if (!Python.isStarted()) return ""
             return Python.getInstance().getModule("android_server").callAttr("mint_bootstrap_url").toString()
+        }
+
+        fun getLocalAuthToken(context: Context): String {
+            if (Python.isStarted()) {
+                val fromPy = runCatching {
+                    Python.getInstance().getModule("android_server").callAttr("get_local_auth_token").toString()
+                }.getOrDefault("")
+                if (fromPy.isNotBlank()) return fromPy
+            }
+            val tokenFile = File(dataDirFor(context), ".android_local_owner_token")
+            return runCatching { tokenFile.readText().trim() }.getOrDefault("")
         }
 
         fun resetUiBundle(context: Context): Boolean {

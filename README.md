@@ -1,42 +1,42 @@
-# DiceFrame Android
+<p align="center">
+  <img src="docs/assets/diceframe-logo.svg" width="88" height="88" alt="DiceFrame Logo">
+</p>
+<h1 align="center">DiceFrame for Android</h1>
+<p align="center">English | <a href="README_zh-CN.md">简体中文</a></p>
+<p align="center">
+  <a href="https://github.com/diceframe/diceframe-android/releases"><img src="https://img.shields.io/github/v/release/diceframe/diceframe-android?style=flat-square&logo=android&label=Release" alt="GitHub Release"></a>
+  <a href="https://github.com/diceframe/diceframe-android/stargazers"><img src="https://img.shields.io/github/stars/diceframe/diceframe-android?style=flat-square&logo=github&label=Stars" alt="GitHub Stars"></a>
+  <a href="https://github.com/diceframe/diceframe"><img src="https://img.shields.io/badge/Core-diceframe%2Fdiceframe-d8ad52?style=flat-square" alt="DiceFrame Core"></a>
+</p>
 
-DiceFrame 官方路线全量端侧 Android 客户端（包名：`com.diceframe.app`）：将完整 **DiceFrame**（Python `aiohttp` 权威后端 + `frontend-v3` 静态前端）直接嵌入到 Android 单机 APK 中运行，并支持一键切换「本机全量引擎 / 连接远端服务器」双模式。
+The official Android app for [DiceFrame](https://github.com/diceframe/diceframe) — run full AI-powered tabletop RPG campaigns right on your phone, or connect seamlessly to your desktop / self-hosted DiceFrame server.
 
-## 架构概览
+## Features
 
-```text
-Android App (com.diceframe.app · Kotlin 薄壳，零游戏业务逻辑)
-├─ MainActivity        WebView 承载 static-v3 + Android 15 安全区/键盘避让 + 可拖拽 DF 浮标 + JSBridge
-├─ AppUpdater          独立 Android 更新通道（拉取 android-manifest.json + 镜像轮换 + SHA-256 + 覆盖安装）
-├─ DiceFrameService    Foreground Service 前台保活 + SHA-256 增量解压 + 启停嵌入式 Python 后端
-└─ Chaquopy 17+ (Python 3.13 / arm64-v8a)
-    └─ android_server.py
-        ├─ 固定首选端口 18765（保持 Origin 稳定，永久保留 WebView localStorage）
-        ├─ 同步注入 ES2024 Polyfill（兼容老内核 Android WebView，修复 Promise.withResolvers）
-        ├─ Android SELinux os.link 降级兼容（ServerIdentityStore）
-        └─ 屏蔽 PC 自更新器与 SIGINT 进程自杀
-```
+- **Complete Standalone Experience**: Runs the full DiceFrame experience locally on your phone (AI storytelling, rulesets, character sheets, lorebooks, long-term memory, voice, and scene galleries) with zero extra server setup.
+- **Cross-Device Campaign Handoff (PC ↔ Phone)**:
+  - **Direct / LAN Sync**: Pair with your desktop DiceFrame host using a pairing code or access password to pull or push campaigns along with chat logs, media assets, and long-term memories.
+  - **Encrypted WebDAV Relay**: Use any WebDAV storage (Nextcloud, Alist, Jianguoyun, etc.) with optional client-side AES-256-GCM end-to-end encryption to continue playing across devices while away from home.
+  - **Conflict Protection**: Automatically detects diverged edits on both devices and saves a local backup snapshot before any overwrite.
+- **In-Place Updates**: Check for updates directly inside the app and upgrade in place while preserving all local campaigns, memories, and settings.
+- **Immersive Mobile UI**: Adapts status and navigation bars automatically to light/dark themes and skins, with a draggable low-profile control center button.
+- **Remote Host Mode**: Switch anytime to connect directly to a remote DiceFrame instance on your PC or cloud server.
 
-## 更新通道与热更新隔离
+## Download & Install
 
-1. **App 本体 / 后端 / 规则更新（Android 通道）**：
-   - 点右侧 `DF` 浮标 →「检查 App 更新」（也已向前端暴露 `window.__DF_ANDROID__.checkApkUpdate()` 供主仓设置页对接）；
-   - 拉取最新 GitHub Release 的 `android-manifest.json`（内置国内镜像兜底）→ 下载 APK → 严格校验 SHA-256 → 调起系统安装器直接覆盖升级（固定签名，存档 100% 保留）。
-2. **纯前端界面小修（ADR-0018 UI Bundle）**：
-   - 沿用主仓 `api_contract_version` / `min_app_version` 双门控与升级自动对账；
-   - `DF` 浮标内置「重置回内置前端（清除热更与缓存）」逃生口，即使外部前端包异常白屏也能 1 秒恢复。
-3. **PC 自更新器**：
-   - 在 Android 端自动返回 `platform_channel: "android-apk"` 并阻止 PC zip 下载与 `SIGINT` 重启。
+1. Download the latest signed `.apk` from [Releases](https://github.com/diceframe/diceframe-android/releases/latest).
+2. Requirements: **Android 8.0+** (`arm64-v8a` 64-bit devices).
+3. **Upgrading**: Install the new APK over your existing official release, or open **Settings → Check for Updates** (or the floating control center) inside the app to update in place without losing data.
 
-## 固定签名证书（永久覆盖升级）
+## Syncing Between PC and Phone
 
-仓库已在 GitHub Actions Secrets 配置 30 年固定 PKCS#12 签名证书（`ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD`）。
-版本号使用跨仓库单调递增公式：`major * 1_000_000 + minor * 10_000 + patch * 100 + min(run_number, 99)`，未来从 `EOEOY/diceframe-android` 迁至 `diceframe/diceframe-android` 同样可无痛覆盖升级。
+1. Tap the floating gear icon on the right edge to open the **Control Center** → **Cross-Device Handoff**.
+2. Choose either channel:
+   - **Direct / LAN Host**: Generate a pairing code on your desktop DiceFrame (or enter its access password) and add your computer address to compare, pull, or push campaigns.
+   - **WebDAV Cloud Relay**: Configure the same WebDAV URL, credentials, and optional encryption passphrase on both PC and phone to hand off campaigns anytime across networks.
 
-## 同步 `diceframe/diceframe@main` 与本地验证
+## Releases & Feedback
 
-- **云端同步发版**：GitHub Actions → `Build DiceFrame Android APK` → `Run workflow`（默认拉取 `diceframe/diceframe@main`，勾选 `publish_release` 同步发布 GitHub Release + `android-manifest.json`）。
-- **本地隔离沙箱测试（无需 Android SDK）**：
-  ```bash
-  python scripts/test_embedded_local.py --source ../diceframe
-  ```
+- Android builds track [diceframe/diceframe](https://github.com/diceframe/diceframe) releases automatically and are published under [Releases](https://github.com/diceframe/diceframe-android/releases).
+- For Android-specific issues, crash logs, or suggestions, please open an issue in [Issues](https://github.com/diceframe/diceframe-android/issues) (you can copy runtime logs directly from the in-app Control Center).
+- For core engine, ruleset, and web interface contributions, visit [diceframe/diceframe](https://github.com/diceframe/diceframe).

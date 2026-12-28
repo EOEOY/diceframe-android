@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">DiceFrame</string>
-    <string name="notif_channel_name">DiceFrame 本地引擎</string>
-    <string name="notif_channel_desc">保持本地 DiceFrame 服务端在后台运行，防止生成回复时断连</string>
-    <string name="notif_title">DiceFrame 本地引擎运行中</string>
-    <string name="notif_text_starting">正在启动本地 DiceFrame 引擎…</string>
-    <string name="notif_text_ready">本机服务已就绪：%1$s</string>
+    <string name="notif_channel_name">DiceFrame Local Engine</string>
+    <string name="notif_channel_desc">Keeps the embedded DiceFrame server running in the background during story generation</string>
+    <string name="notif_title">DiceFrame Local Engine Running</string>
+    <string name="notif_text_starting">Starting local DiceFrame engine…</string>
+    <string name="notif_text_ready">Local server ready: %1$s</string>
 </resources>

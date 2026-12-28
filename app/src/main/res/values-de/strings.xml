@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DiceFrame</string>
+    <string name="notif_channel_name">DiceFrame Lokale Engine</string>
+    <string name="notif_channel_desc">Hält den lokalen DiceFrame-Server im Hintergrund aktiv, damit Antworten nicht abbrechen</string>
+    <string name="notif_title">DiceFrame Lokale Engine aktiv</string>
+    <string name="notif_text_starting">Lokale DiceFrame-Engine wird gestartet…</string>
+    <string name="notif_text_ready">Lokaler Server bereit: %1$s</string>
+</resources>

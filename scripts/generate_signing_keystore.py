@@ -62,12 +62,19 @@ def main() -> int:
         .sign(key, hashes.SHA256())
     )
 
+    enc = (
+        serialization.PrivateFormat.PKCS12.encryption_builder()
+        .kdf_rounds(50000)
+        .key_cert_algorithm(pkcs12.PBES.PBESv1SHA1And3KeyTripleDESCBC)
+        .hmac_hash(hashes.SHA1())
+        .build(password.encode("utf-8"))
+    )
     p12_bytes = pkcs12.serialize_key_and_certificates(
         name=args.alias.encode("utf-8"),
         key=key,
         cert=cert,
         cas=None,
-        encryption_algorithm=serialization.BestAvailableEncryption(password.encode("utf-8")),
+        encryption_algorithm=enc,
     )
     out_path.write_bytes(p12_bytes)
 

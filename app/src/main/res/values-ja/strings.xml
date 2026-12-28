@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DiceFrame</string>
+    <string name="notif_channel_name">DiceFrame ローカルエンジン</string>
+    <string name="notif_channel_desc">応答生成中の切断を防ぐため、ローカル DiceFrame サーバーをバックグラウンドで維持します</string>
+    <string name="notif_title">DiceFrame ローカルエンジン稼働中</string>
+    <string name="notif_text_starting">ローカル DiceFrame エンジンを起動しています…</string>
+    <string name="notif_text_ready">ローカルサーバー準備完了: %1$s</string>
+</resources>
