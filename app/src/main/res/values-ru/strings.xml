@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DiceFrame</string>
+    <string name="notif_channel_name">Локальный движок DiceFrame</string>
+    <string name="notif_channel_desc">Поддерживает работу встроенного сервера DiceFrame в фоне во время генерации ответов</string>
+    <string name="notif_title">Локальный движок DiceFrame работает</string>
+    <string name="notif_text_starting">Запуск локального движка DiceFrame…</string>
+    <string name="notif_text_ready">Локальный сервер готов: %1$s</string>
+</resources>

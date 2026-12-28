@@ -118,6 +118,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        HostStrings.init(this)
         configureImmersiveSystemBars()
         buildLayout()
         applySystemBarInsets()
@@ -210,7 +211,7 @@ class MainActivity : AppCompatActivity() {
         overlayView.addView(statusTitle)
 
         statusSubtitle = TextView(this).apply {
-            text = "正在准备运行环境…"
+            text = HostStrings.t("preparing_env")
             textSize = 14f
             setTextColor(Color.parseColor("#A69B8A"))
             gravity = Gravity.CENTER
@@ -249,7 +250,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         retryButton = Button(this).apply {
-            text = "重试启动"
+            text = HostStrings.t("retry_start")
             visibility = View.GONE
             setOnClickListener {
                 loadedOrigin = ""
@@ -259,7 +260,7 @@ class MainActivity : AppCompatActivity() {
         buttonRow.addView(retryButton)
 
         remoteButton = Button(this).apply {
-            text = "控制中心 / 连接远程"
+            text = HostStrings.t("control_or_remote")
             setOnClickListener { showControlCenter() }
         }
         buttonRow.addView(remoteButton)
@@ -268,7 +269,7 @@ class MainActivity : AppCompatActivity() {
 
         // Compact draggable dark-gold gear icon floating button with update badge dot
         floatingControlButton = FrameLayout(this).apply {
-            contentDescription = "DiceFrame 控制中心"
+            contentDescription = HostStrings.t("cc_cdesc")
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#CC1B1611"))
@@ -475,9 +476,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 runCatching {
                     getSystemService(DownloadManager::class.java).enqueue(req)
-                    Toast.makeText(this, "开始下载：$filename", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, HostStrings.t("download_started", filename), Toast.LENGTH_SHORT).show()
                 }.onFailure {
-                    Toast.makeText(this, "下载失败：${it.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, HostStrings.t("download_failed_toast", it.message ?: ""), Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -503,7 +504,7 @@ class MainActivity : AppCompatActivity() {
                 progressBar.visibility = View.VISIBLE
                 errorScroll.visibility = View.GONE
                 retryButton.visibility = View.GONE
-                statusSubtitle.text = snap.message.ifBlank { "正在启动本地引擎…" }
+                statusSubtitle.text = snap.message.ifBlank { HostStrings.t("starting_engine") }
             }
             ServerPhase.READY -> {
                 overlayView.visibility = View.GONE
@@ -546,41 +547,42 @@ class MainActivity : AppCompatActivity() {
 
     private fun showControlCenter() {
         val subtitle = if (isRemoteMode()) {
-            "远程客户端 · ${getRemoteUrl()}"
+            HostStrings.t("cc_sub_remote", getRemoteUrl())
         } else {
             val snap = ServerStateBus.current
-            "本机全量引擎 v${BuildConfig.VERSION_NAME} · ${snap.url.ifBlank { "启动中" }}"
+            HostStrings.t("cc_sub_local", BuildConfig.VERSION_NAME, snap.url.ifBlank { HostStrings.t("cc_starting") })
         }
         val foundUpdate = availableRelease
-        val updateBadge = if (foundUpdate != null && foundUpdate.versionCode > BuildConfig.VERSION_CODE) {
-            "有新版"
+        val hasNew = foundUpdate != null && foundUpdate.versionCode > BuildConfig.VERSION_CODE
+        val updateBadge = if (hasNew) {
+            HostStrings.t("cc_update_badge_new")
         } else {
             "v${BuildConfig.VERSION_NAME}"
         }
 
         val primaryCards = listOf(
             DfSheetDialog.ActionItem(
-                title = "跨端接力同步",
-                subtitle = "局域网直连电脑或 WebDAV 端到端加密中转",
-                badge = "PC ↔ 手机",
+                title = HostStrings.t("cc_handoff_title"),
+                subtitle = HostStrings.t("cc_handoff_sub"),
+                badge = HostStrings.t("cc_handoff_badge"),
                 accent = true,
             ) { openHandoffSyncDialog() },
             DfSheetDialog.ActionItem(
-                title = "检查 App 更新",
-                subtitle = if (foundUpdate != null && foundUpdate.versionCode > BuildConfig.VERSION_CODE) {
-                    "发现新版 ${foundUpdate.versionName}，支持原地覆盖升级"
+                title = HostStrings.t("cc_update_title"),
+                subtitle = if (hasNew && foundUpdate != null) {
+                    HostStrings.t("cc_update_sub_new", foundUpdate.versionName)
                 } else {
-                    "核验官方发布通道，支持原地覆盖保留全部存档"
+                    HostStrings.t("cc_update_sub_default")
                 },
                 badge = updateBadge,
-                accent = foundUpdate != null && foundUpdate.versionCode > BuildConfig.VERSION_CODE,
+                accent = hasNew,
             ) { checkForApkUpdate(silent = false) },
         )
 
         val quickTiles = listOf(
             DfSheetDialog.TileItem(
-                title = if (isRemoteMode()) "切回本机引擎" else "连接远程主机",
-                subtitle = if (isRemoteMode()) "恢复手机内置后端" else "作为轻客户端连电脑",
+                title = if (isRemoteMode()) HostStrings.t("cc_tile_back_local") else HostStrings.t("cc_tile_remote"),
+                subtitle = if (isRemoteMode()) HostStrings.t("cc_tile_back_local_sub") else HostStrings.t("cc_tile_remote_sub"),
             ) {
                 if (isRemoteMode()) {
                     prefs.edit().putBoolean(KEY_REMOTE_MODE, false).apply()
@@ -592,12 +594,12 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             DfSheetDialog.TileItem(
-                title = "刷新当前页面",
-                subtitle = "重载界面，不重启引擎",
+                title = HostStrings.t("cc_tile_reload"),
+                subtitle = HostStrings.t("cc_tile_reload_sub"),
             ) { webView.reload() },
             DfSheetDialog.TileItem(
-                title = "重启本机引擎",
-                subtitle = "保持端口 18765 重拉",
+                title = HostStrings.t("cc_tile_restart"),
+                subtitle = HostStrings.t("cc_tile_restart_sub"),
             ) {
                 prefs.edit().putBoolean(KEY_REMOTE_MODE, false).apply()
                 loadedOrigin = ""
@@ -605,20 +607,20 @@ class MainActivity : AppCompatActivity() {
                 DiceFrameService.restart(this)
             },
             DfSheetDialog.TileItem(
-                title = "重置内置前端",
-                subtitle = "清热更缓存，保存档",
+                title = HostStrings.t("cc_tile_reset_ui"),
+                subtitle = HostStrings.t("cc_tile_reset_ui_sub"),
             ) { confirmResetUiBundle() },
         )
 
         val logRow = DfSheetDialog.ActionItem(
-            title = "查看 Python 引擎日志",
-            subtitle = "排查问题或一键复制诊断日志",
-            badge = "诊断",
+            title = HostStrings.t("cc_logs_title"),
+            subtitle = HostStrings.t("cc_logs_sub"),
+            badge = HostStrings.t("cc_logs_badge"),
         ) { showPythonLogsDialog() }
 
         DfSheetDialog.showControlCenter(
             activity = this,
-            title = "DiceFrame 控制中心",
+            title = HostStrings.t("cc_title"),
             subtitle = subtitle,
             primaryCards = primaryCards,
             quickTiles = quickTiles,
@@ -649,8 +651,8 @@ class MainActivity : AppCompatActivity() {
         val progress = if (!silent) {
             DfSheetDialog.showProgress(
                 activity = this,
-                title = "检查 App 更新",
-                message = "正在连接更新通道（${BuildConfig.UPDATE_REPO}）…",
+                title = HostStrings.t("cc_update_title"),
+                message = HostStrings.t("upd_checking_msg", BuildConfig.UPDATE_REPO),
             )
         } else {
             null
@@ -666,9 +668,14 @@ class MainActivity : AppCompatActivity() {
                     if (!silent) {
                         DfSheetDialog.showConfirm(
                             activity = this,
-                            title = "检查更新失败",
-                            message = "当前版本：${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})\n\n原因：${err.message}",
-                            positiveText = "确定",
+                            title = HostStrings.t("upd_check_failed"),
+                            message = HostStrings.t(
+                                "upd_check_failed_body",
+                                BuildConfig.VERSION_NAME,
+                                BuildConfig.VERSION_CODE,
+                                err.message ?: HostStrings.t("unknown_error"),
+                            ),
+                            positiveText = HostStrings.t("ok"),
                         )
                     }
                 }.onSuccess { rel ->
@@ -679,9 +686,9 @@ class MainActivity : AppCompatActivity() {
                         if (!silent) {
                             DfSheetDialog.showConfirm(
                                 activity = this,
-                                title = "已是最新版本",
-                                message = "当前版本：${BuildConfig.VERSION_NAME}\n最新线上版本：${rel.versionName}",
-                                positiveText = "确定",
+                                title = HostStrings.t("upd_latest_title"),
+                                message = HostStrings.t("upd_latest_body", BuildConfig.VERSION_NAME, rel.versionName),
+                                positiveText = HostStrings.t("ok"),
                             )
                         }
                     } else {
@@ -699,39 +706,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showReleaseAvailableDialog(rel: AndroidReleaseInfo, allowSkip: Boolean) {
-        val sizeMb = if (rel.sizeBytes > 0) String.format("%.1f MB", rel.sizeBytes / 1048576.0) else "未知大小"
+        val sizeMb = if (rel.sizeBytes > 0) String.format("%.1f MB", rel.sizeBytes / 1048576.0) else HostStrings.t("upd_size_unknown")
         val msg = buildString {
-            append("当前版本：${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})\n")
-            append("发现新版：${rel.versionName} (code ${rel.versionCode})\n")
-            if (rel.coreVersion.isNotBlank()) append("内置核心：v${rel.coreVersion}\n")
-            append("包体大小：$sizeMb\n")
-            if (rel.notes.isNotBlank()) append("\n更新说明：\n${rel.notes}")
-            append("\n\n支持原地覆盖升级，本地存档与配置将完整保留。")
+            append(HostStrings.t("upd_found_body_base", BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, rel.versionName, rel.versionCode))
+            if (rel.coreVersion.isNotBlank()) append(HostStrings.t("upd_core_line", rel.coreVersion))
+            append(HostStrings.t("upd_size_line", sizeMb))
+            if (rel.notes.isNotBlank()) append(HostStrings.t("upd_notes_header", rel.notes))
+            append(HostStrings.t("upd_preserve_note"))
         }
         DfSheetDialog.showConfirm(
             activity = this,
-            title = "发现新版本 ${rel.versionName}",
+            title = HostStrings.t("upd_found_title", rel.versionName),
             message = msg,
-            positiveText = "立即下载并安装",
+            positiveText = HostStrings.t("upd_install_now"),
             onPositive = { downloadAndInstallApk(rel) },
-            neutralText = if (allowSkip) "忽略此版本" else null,
+            neutralText = if (allowSkip) HostStrings.t("upd_skip_version") else null,
             onNeutral = if (allowSkip) {
                 {
                     prefs.edit().putInt(KEY_SKIPPED_VERSION_CODE, rel.versionCode).apply()
-                    Toast.makeText(this, "已忽略 ${rel.versionName}，可随时在控制中心手动更新", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, HostStrings.t("upd_skipped_toast", rel.versionName), Toast.LENGTH_SHORT).show()
                 }
             } else {
                 null
             },
-            negativeText = "稍后提醒",
+            negativeText = HostStrings.t("upd_later"),
         )
     }
 
     private fun downloadAndInstallApk(release: AndroidReleaseInfo) {
         val progress = DfSheetDialog.showProgress(
             activity = this,
-            title = "下载 ${release.versionName}",
-            message = "正在连接镜像节点…",
+            title = HostStrings.t("upd_dl_title", release.versionName),
+            message = HostStrings.t("upd_dl_connecting"),
             determinate = true,
         )
 
@@ -742,10 +748,10 @@ class MainActivity : AppCompatActivity() {
                         val pct = (done * 100 / total).coerceIn(0, 100).toInt()
                         progress.setPercent(pct)
                         progress.updateMessage(
-                            String.format("已下载 %.1f / %.1f MB (%d%%)", done / 1048576.0, total / 1048576.0, pct)
+                            HostStrings.t("upd_dl_progress", done / 1048576.0, total / 1048576.0, pct)
                         )
                     } else {
-                        progress.updateMessage(String.format("已下载 %.1f MB…", done / 1048576.0))
+                        progress.updateMessage(HostStrings.t("upd_dl_progress_indet", done / 1048576.0))
                     }
                 }
             }
@@ -755,13 +761,13 @@ class MainActivity : AppCompatActivity() {
                 result.onFailure { err ->
                     DfSheetDialog.showConfirm(
                         activity = this,
-                        title = "下载失败",
-                        message = err.message ?: "未知错误",
-                        positiveText = "在浏览器打开下载页",
+                        title = HostStrings.t("upd_dl_failed_title"),
+                        message = err.message ?: HostStrings.t("unknown_error"),
+                        positiveText = HostStrings.t("upd_open_browser"),
                         onPositive = {
                             runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(release.releasePageUrl))) }
                         },
-                        negativeText = "取消",
+                        negativeText = HostStrings.t("cancel"),
                         danger = true,
                     )
                 }.onSuccess { apkFile ->
@@ -769,11 +775,11 @@ class MainActivity : AppCompatActivity() {
                         pendingInstallApk = apkFile
                         DfSheetDialog.showConfirm(
                             activity = this,
-                            title = "需要允许安装应用",
-                            message = "安装包校验通过！请在系统设置中允许 DiceFrame 安装更新包，返回后将自动继续覆盖升级。",
-                            positiveText = "去开启权限",
+                            title = HostStrings.t("upd_perm_title"),
+                            message = HostStrings.t("upd_perm_body"),
+                            positiveText = HostStrings.t("upd_perm_open"),
                             onPositive = { AppUpdater.openInstallPermissionSettings(this) },
-                            negativeText = "取消",
+                            negativeText = HostStrings.t("cancel"),
                             onNegative = { pendingInstallApk = null },
                         )
                     } else {
@@ -787,9 +793,9 @@ class MainActivity : AppCompatActivity() {
     private fun confirmResetUiBundle() {
         DfSheetDialog.showConfirm(
             activity = this,
-            title = "重置回内置前端",
-            message = "将清除外部下载的前端热更新包指向与 WebView 缓存，恢复到随 APK 内置的界面（不影响任何游戏存档与配置）。",
-            positiveText = "立即重置",
+            title = HostStrings.t("reset_ui_title"),
+            message = HostStrings.t("reset_ui_body"),
+            positiveText = HostStrings.t("reset_ui_confirm"),
             onPositive = {
                 DiceFrameService.resetUiBundle(this)
                 webView.clearCache(true)
@@ -799,9 +805,9 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     DiceFrameService.restart(this)
                 }
-                Toast.makeText(this, "已重置回内置前端，正在重载…", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, HostStrings.t("reset_ui_toast"), Toast.LENGTH_SHORT).show()
             },
-            negativeText = "取消",
+            negativeText = HostStrings.t("cancel"),
             danger = true,
         )
     }
@@ -809,21 +815,21 @@ class MainActivity : AppCompatActivity() {
     private fun promptRemoteUrlDialog() {
         DfSheetDialog.showFormSheet(
             activity = this,
-            title = "连接远程 DiceFrame 服务器",
-            subtitle = "作为轻客户端接入你电脑或云服务器上的 DiceFrame 实例，随时可在控制中心切回本机全量引擎。",
+            title = HostStrings.t("remote_title"),
+            subtitle = HostStrings.t("remote_sub"),
             fields = listOf(
                 DfSheetDialog.FormField(
                     key = "url",
-                    label = "服务器地址",
-                    hint = "例如 http://192.168.1.10:8080 或 https://your-host",
+                    label = HostStrings.t("remote_url_label"),
+                    hint = HostStrings.t("remote_url_hint"),
                     initialValue = getRemoteUrl(),
                 ),
             ),
-            submitText = "连接",
+            submitText = HostStrings.t("remote_connect"),
         ) { values, _ ->
             val raw = values["url"].orEmpty().trim()
             if (raw.isBlank()) {
-                Toast.makeText(this, "请输入服务器地址", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, HostStrings.t("remote_url_empty"), Toast.LENGTH_SHORT).show()
                 return@showFormSheet
             }
             val normalized = if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "http://$raw"
@@ -837,18 +843,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun showPythonLogsDialog() {
         val logs = runCatching { DiceFrameService.fetchRecentLogs(200) }
-            .getOrDefault("(Python 引擎尚未启动)")
-            .ifBlank { "(暂无日志)" }
+            .getOrDefault(HostStrings.t("logs_not_started"))
+            .ifBlank { HostStrings.t("logs_empty") }
         DfSheetDialog.showTextViewer(
             activity = this,
-            title = "DiceFrame Python 日志",
+            title = HostStrings.t("logs_title"),
             content = logs,
             monospace = true,
-            actionText = "复制日志",
+            actionText = HostStrings.t("logs_copy"),
             onAction = {
                 val cm = getSystemService(ClipboardManager::class.java)
                 cm.setPrimaryClip(ClipData.newPlainText("diceframe-logs", logs))
-                Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, HostStrings.t("copied"), Toast.LENGTH_SHORT).show()
             },
         )
     }
@@ -909,6 +915,16 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun syncSystemBars(bgHex: String, isLight: Boolean) {
             runOnUiThread { applyDynamicSystemBarTheme(bgHex, isLight) }
+        }
+
+        @JavascriptInterface
+        fun syncLocale(locale: String) {
+            HostStrings.setLocale(applicationContext, locale)
+            runOnUiThread {
+                if (::floatingControlButton.isInitialized) {
+                    floatingControlButton.contentDescription = HostStrings.t("cc_cdesc")
+                }
+            }
         }
     }
 

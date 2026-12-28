@@ -173,7 +173,7 @@ object DfSheetDialog {
         }
         root.addView(scroll)
 
-        root.addView(buildSecondaryButton(activity, "关闭") {
+        root.addView(buildSecondaryButton(activity, HostStrings.t("close")) {
             dialog.dismiss()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -251,7 +251,7 @@ object DfSheetDialog {
         title: String,
         subtitle: String = "",
         items: List<ActionItem>,
-        footerActionText: String = "关闭",
+        footerActionText: String = HostStrings.t("close"),
         onFooterAction: (() -> Unit)? = null,
     ): Dialog {
         val dialog = createSheetDialog(activity)
@@ -303,8 +303,8 @@ object DfSheetDialog {
         title: String,
         subtitle: String = "",
         fields: List<FormField>,
-        submitText: String = "保存",
-        cancelText: String = "取消",
+        submitText: String = HostStrings.t("save"),
+        cancelText: String = HostStrings.t("cancel"),
         onSubmit: (values: Map<String, String>, checks: Map<String, Boolean>) -> Unit,
     ): Dialog {
         val dialog = createSheetDialog(activity)
@@ -421,7 +421,7 @@ object DfSheetDialog {
         activity: Activity,
         title: String,
         message: String,
-        positiveText: String = "确定",
+        positiveText: String = HostStrings.t("ok"),
         onPositive: (() -> Unit)? = null,
         negativeText: String? = null,
         onNegative: (() -> Unit)? = null,
@@ -623,7 +623,7 @@ object DfSheetDialog {
             ).apply { topMargin = dp(activity, 12) }
         }
         if (!actionText.isNullOrBlank()) {
-            btnRow.addView(buildSecondaryButton(activity, "关闭") {
+            btnRow.addView(buildSecondaryButton(activity, HostStrings.t("close")) {
                 dialog.dismiss()
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -637,7 +637,7 @@ object DfSheetDialog {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f)
             })
         } else {
-            btnRow.addView(buildPrimaryButton(activity, "确定", danger = false) {
+            btnRow.addView(buildPrimaryButton(activity, HostStrings.t("ok"), danger = false) {
                 dialog.dismiss()
             })
         }
