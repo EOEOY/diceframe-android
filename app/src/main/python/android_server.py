@@ -712,6 +712,13 @@ class EmbeddedDiceFrameServer:
 
         app.router.add_get(_BOOTSTRAP_PATH, _android_bootstrap_handler)
 
+        try:
+            from android_handoff_routes import register_android_handoff_if_missing
+
+            register_android_handoff_if_missing(app, data_dir=runtime_paths.data_dir)
+        except Exception:
+            logger.exception("Failed to mount Android cross-device handoff routes")
+
         async def _attach_actions(application: web.Application) -> None:
             config_controller.attach_agent_actions(application, application["api"])
 
@@ -809,6 +816,12 @@ def stop_server(timeout_sec: float = 10.0) -> bool:
 def mint_bootstrap_url() -> str:
     """Chaquopy entry point: mint a fresh one-time login bootstrap URL."""
     return _SERVER.mint_bootstrap_url()
+
+
+def get_local_auth_token() -> str:
+    """Chaquopy entry point: return the loopback owner token for in-process Kotlin UI."""
+    with _SERVER._lock:
+        return _SERVER._local_token
 
 
 def reset_ui_bundle(data_dir: str) -> str:

@@ -159,7 +159,7 @@ def main() -> int:
         assert rule_count > 0
         print(f"      /api/rules OK ({rule_count} rules)")
 
-        print("[6/7] Probing / (static-v3 HTML + ES2024 Promise.withResolvers polyfill) ...")
+        print("[6/8] Probing / (static-v3 HTML + ES2024 Promise.withResolvers polyfill) ...")
         code, html = _http_request(f"{base}/")
         assert code == 200
         assert "<html" in html.lower() and 'id="app"' in html.lower()
@@ -167,14 +167,26 @@ def main() -> int:
         assert 'data-df-android-polyfill="1"' in html
         print(f"      / OK ({len(html)} bytes, ES2024 polyfill verified)")
 
+        print("[7/8] Probing /api/sync/handoff/* (cross-device handoff routes) ...")
+        code, unauth_body = _http_request(f"{base}/api/sync/handoff/catalog")
+        assert code in (401, 403), f"expected 401/403 without owner token, got {code}"
+        code, cat_body = _http_request(f"{base}/api/sync/handoff/catalog", headers=auth_headers)
+        assert code == 200, f"expected 200 on handoff catalog, got {code}: {cat_body}"
+        cat = json.loads(cat_body)
+        assert cat.get("ok") is True and isinstance(cat.get("games"), list)
+        code, dav_body = _http_request(f"{base}/api/sync/handoff/webdav/config", headers=auth_headers)
+        assert code == 200 and json.loads(dav_body).get("ok") is True
+        assert android_server.get_local_auth_token() == token
+        print(f"      /api/sync/handoff/* OK (games={len(cat['games'])}, owner-auth enforced)")
+
         logs = android_server.get_recent_logs(200)
         if "No such file or directory" in logs:
             raise AssertionError(f"Missing-file warning detected in logs:\n{logs}")
 
-        print("[7/7] Stopping embedded server cleanly...")
+        print("[8/8] Stopping embedded server cleanly...")
         stopped = android_server.stop_server(timeout_sec=10.0)
         assert stopped is True
-        print("      All 7 sandbox checks PASSED!")
+        print("      All 8 sandbox checks PASSED!")
         return 0
     finally:
         shutil.rmtree(tmp_base, ignore_errors=True)

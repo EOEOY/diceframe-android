@@ -473,44 +473,73 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showHostOptionsDialog() {
-        val modeLabel = if (isRemoteMode()) {
-            "远程模式 (${getRemoteUrl()})"
+        val subtitle = if (isRemoteMode()) {
+            "当前连接：${getRemoteUrl()}"
         } else {
-            "本机全量引擎 v${BuildConfig.VERSION_NAME}"
+            val snap = ServerStateBus.current
+            "内置核心 v${BuildConfig.CORE_VERSION} · ${snap.url.ifBlank { "本地引擎" }}"
         }
-        val items = arrayOf(
-            "检查 App 更新（覆盖升级）",
-            "切换到本机全量引擎",
-            "连接到远程 DiceFrame 服务器…",
-            "重置回内置前端（清除热更与缓存）",
-            "重新加载当前页面",
-            "重启本机引擎",
-            "查看 Python 引擎日志",
-        )
-        AlertDialog.Builder(this)
-            .setTitle(modeLabel)
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> checkForApkUpdate()
-                    1 -> {
-                        prefs.edit().putBoolean(KEY_REMOTE_MODE, false).apply()
-                        loadedOrigin = ""
-                        ServerStateBus.subscribe(stateListener)
-                        DiceFrameService.start(this)
-                    }
-                    2 -> promptRemoteUrlDialog()
-                    3 -> confirmResetUiBundle()
-                    4 -> webView.reload()
-                    5 -> {
-                        prefs.edit().putBoolean(KEY_REMOTE_MODE, false).apply()
-                        loadedOrigin = ""
-                        ServerStateBus.subscribe(stateListener)
-                        DiceFrameService.restart(this)
-                    }
-                    6 -> showPythonLogsDialog()
+        val items = listOf(
+            DfSheetDialog.ActionItem(
+                title = "跨端接力同步",
+                subtitle = "局域网 / 直连电脑，或 WebDAV 云端加密中转",
+                badge = "PC ↔ 手机",
+                accent = true,
+            ) { openHandoffSyncDialog() },
+            DfSheetDialog.ActionItem(
+                title = "检查 App 更新",
+                subtitle = "当前 v${BuildConfig.VERSION_NAME} · 支持直接覆盖升级",
+                badge = "更新",
+            ) { checkForApkUpdate() },
+            DfSheetDialog.ActionItem(
+                title = if (isRemoteMode()) "切回本机全量引擎" else "连接远程 DiceFrame 服务器",
+                subtitle = if (isRemoteMode()) "停止远程连接，恢复使用手机内置 Python 引擎" else "仅作轻客户端接入家里的电脑或云服务器",
+            ) {
+                if (isRemoteMode()) {
+                    prefs.edit().putBoolean(KEY_REMOTE_MODE, false).apply()
+                    loadedOrigin = ""
+                    ServerStateBus.subscribe(stateListener)
+                    DiceFrameService.start(this)
+                } else {
+                    promptRemoteUrlDialog()
                 }
+            },
+            DfSheetDialog.ActionItem(
+                title = "重新加载当前页面",
+                subtitle = "刷新前端界面（不重启本地 Python 引擎）",
+            ) { webView.reload() },
+            DfSheetDialog.ActionItem(
+                title = "重启本机引擎",
+                subtitle = "重新拉起内置 Python 服务（端口保持 18765）",
+            ) {
+                prefs.edit().putBoolean(KEY_REMOTE_MODE, false).apply()
+                loadedOrigin = ""
+                ServerStateBus.subscribe(stateListener)
+                DiceFrameService.restart(this)
+            },
+            DfSheetDialog.ActionItem(
+                title = "重置回内置前端",
+                subtitle = "清除外部热更新包与 WebView 缓存（不影响存档）",
+            ) { confirmResetUiBundle() },
+            DfSheetDialog.ActionItem(
+                title = "查看 Python 引擎日志",
+                subtitle = "用于排查问题或一键复制诊断日志",
+            ) { showPythonLogsDialog() },
+        )
+        DfSheetDialog.showActionSheet(
+            activity = this,
+            title = "DiceFrame 控制面板",
+            subtitle = subtitle,
+            items = items,
+        )
+    }
+
+    private fun openHandoffSyncDialog() {
+        HandoffSyncDialog(this, ioExecutor) {
+            if (!isRemoteMode()) {
+                webView.reload()
             }
-            .show()
+        }.show()
     }
 
     private fun checkForApkUpdate() {
@@ -720,6 +749,11 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun resetUiBundle() {
             runOnUiThread { confirmResetUiBundle() }
+        }
+
+        @JavascriptInterface
+        fun openHandoffSync() {
+            runOnUiThread { openHandoffSyncDialog() }
         }
     }
 

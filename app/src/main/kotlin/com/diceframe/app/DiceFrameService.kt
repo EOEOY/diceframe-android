@@ -233,6 +233,17 @@ class DiceFrameService : Service() {
             return Python.getInstance().getModule("android_server").callAttr("mint_bootstrap_url").toString()
         }
 
+        fun getLocalAuthToken(context: Context): String {
+            if (Python.isStarted()) {
+                val fromPy = runCatching {
+                    Python.getInstance().getModule("android_server").callAttr("get_local_auth_token").toString()
+                }.getOrDefault("")
+                if (fromPy.isNotBlank()) return fromPy
+            }
+            val tokenFile = File(dataDirFor(context), ".android_local_owner_token")
+            return runCatching { tokenFile.readText().trim() }.getOrDefault("")
+        }
+
         fun resetUiBundle(context: Context): Boolean {
             val dataDir = dataDirFor(context)
             // Always clean on filesystem directly so escape hatch works even if Python failed to boot
