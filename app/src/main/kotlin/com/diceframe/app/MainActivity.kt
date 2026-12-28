@@ -14,6 +14,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -61,6 +63,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var remoteButton: Button
     private lateinit var floatingControlButton: FrameLayout
     private lateinit var floatingUpdateDot: View
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val dimFloatingButtonRunnable = Runnable {
+        if (::floatingControlButton.isInitialized) {
+            floatingControlButton.animate()
+                .alpha(FLOATING_IDLE_ALPHA)
+                .setDuration(420L)
+                .start()
+        }
+    }
 
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermission: PermissionRequest? = null
@@ -134,6 +145,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacks(dimFloatingButtonRunnable)
         ServerStateBus.unsubscribe(stateListener)
         ioExecutor.shutdownNow()
         webView.destroy()
@@ -289,6 +301,7 @@ class MainActivity : AppCompatActivity() {
             addView(floatingUpdateDot)
 
             installDraggableClick(this) { showControlCenter() }
+            alpha = FLOATING_IDLE_ALPHA
         }
         rootContainer.addView(floatingControlButton)
 
@@ -312,6 +325,20 @@ class MainActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(rootContainer)
     }
 
+    private fun wakeFloatingButton(autoDimDelayMs: Long = FLOATING_IDLE_DELAY_MS) {
+        uiHandler.removeCallbacks(dimFloatingButtonRunnable)
+        if (::floatingControlButton.isInitialized) {
+            floatingControlButton.animate().cancel()
+            floatingControlButton.animate()
+                .alpha(FLOATING_ACTIVE_ALPHA)
+                .setDuration(140L)
+                .start()
+            if (autoDimDelayMs > 0L) {
+                uiHandler.postDelayed(dimFloatingButtonRunnable, autoDimDelayMs)
+            }
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun installDraggableClick(target: View, onClick: () -> Unit) {
         var downRawX = 0f
@@ -324,6 +351,7 @@ class MainActivity : AppCompatActivity() {
         target.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    wakeFloatingButton(autoDimDelayMs = 0L)
                     downRawX = event.rawX
                     downRawY = event.rawY
                     startTx = v.translationX
@@ -344,9 +372,14 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
                 MotionEvent.ACTION_UP -> {
+                    wakeFloatingButton()
                     if (!dragging) {
                         onClick()
                     }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    wakeFloatingButton()
                     true
                 }
                 else -> false
@@ -886,5 +919,8 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
         private const val KEY_SKIPPED_VERSION_CODE = "skipped_version_code"
         private const val AUTO_UPDATE_COOLDOWN_MS = 12L * 60L * 60L * 1000L
+        private const val FLOATING_IDLE_ALPHA = 0.28f
+        private const val FLOATING_ACTIVE_ALPHA = 0.95f
+        private const val FLOATING_IDLE_DELAY_MS = 3000L
     }
 }
