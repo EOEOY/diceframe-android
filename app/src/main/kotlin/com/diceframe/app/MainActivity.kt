@@ -55,6 +55,7 @@ import com.diceframe.app.capabilities.NfcCapability
 import com.diceframe.app.capabilities.ShakeDiceCapability
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
@@ -237,7 +238,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                     when (signal) {
                         is ShakeSignal.Progress -> {
                             shakeTestProgress?.updateMessage(
-                                String.format("感受到骰子摇晃…（峰值 %.1f m/s²）", signal.peakAccel)
+                                String.format(Locale.ROOT, "感受到骰子摇晃…（峰值 %.1f m/s²）", signal.peakAccel)
                             )
                         }
                         is ShakeSignal.Commit -> {
@@ -251,6 +252,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                                 activity = this,
                                 title = "摇骰出目：d20 = $rolled",
                                 message = String.format(
+                                    Locale.ROOT,
                                     "峰值加速度：%.1f m/s²\n持续时长：%d ms\n\n摇一摇传感器与 HD 震动联动正常！",
                                     signal.peakAccel,
                                     signal.durationMs,
@@ -1810,7 +1812,11 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     }
 
     private fun showReleaseAvailableDialog(rel: AndroidReleaseInfo, allowSkip: Boolean) {
-        val sizeMb = if (rel.sizeBytes > 0) String.format("%.1f MB", rel.sizeBytes / 1048576.0) else HostStrings.t("upd_size_unknown")
+        val sizeMb = if (rel.sizeBytes > 0) {
+            String.format(Locale.ROOT, "%.1f MB", rel.sizeBytes / 1048576.0)
+        } else {
+            HostStrings.t("upd_size_unknown")
+        }
         val msg = buildString {
             append(HostStrings.t("upd_found_body_base", BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, rel.versionName, rel.versionCode))
             if (rel.coreVersion.isNotBlank()) append(HostStrings.t("upd_core_line", rel.coreVersion))

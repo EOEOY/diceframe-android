@@ -12,6 +12,7 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.Locale
 
 data class AndroidReleaseInfo(
     val versionCode: Int,
@@ -31,30 +32,35 @@ object AppUpdater {
         "https://gh-proxy.com/",
     )
 
+    internal fun buildMirrorCandidates(rawUrl: String): List<String> =
+        MIRROR_PREFIXES.map { prefix -> if (prefix.isEmpty()) rawUrl else "$prefix$rawUrl" }
+
+    internal fun parseReleaseManifest(jsonText: String, repo: String = BuildConfig.UPDATE_REPO): AndroidReleaseInfo {
+        val obj = JSONObject(jsonText)
+        return AndroidReleaseInfo(
+            versionCode = obj.getInt("version_code"),
+            versionName = obj.getString("version_name"),
+            coreVersion = obj.optString("core_version", ""),
+            apkUrl = obj.getString("apk_url"),
+            sha256 = obj.optString("sha256", "").trim().lowercase(Locale.ROOT),
+            sizeBytes = obj.optLong("size_bytes", 0L),
+            notes = obj.optString("notes", ""),
+            releasePageUrl = obj.optString("release_url", "https://github.com/$repo/releases"),
+        )
+    }
+
     fun checkLatestRelease(repo: String = BuildConfig.UPDATE_REPO): Result<AndroidReleaseInfo> {
         val rawManifestUrl = "https://github.com/$repo/releases/latest/download/android-manifest.json"
         var lastError: Throwable? = null
 
-        for (prefix in MIRROR_PREFIXES) {
-            val candidateUrl = if (prefix.isEmpty()) rawManifestUrl else "$prefix$rawManifestUrl"
+        for (candidateUrl in buildMirrorCandidates(rawManifestUrl)) {
             try {
                 val request = Request.Builder().url(candidateUrl).get().build()
                 val jsonText = HttpClients.defaultClient.newCall(request).execute().use { resp ->
                     if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code} for $candidateUrl")
                     resp.body?.string() ?: throw IllegalStateException("Empty manifest body")
                 }
-                val obj = JSONObject(jsonText)
-                val info = AndroidReleaseInfo(
-                    versionCode = obj.getInt("version_code"),
-                    versionName = obj.getString("version_name"),
-                    coreVersion = obj.optString("core_version", ""),
-                    apkUrl = obj.getString("apk_url"),
-                    sha256 = obj.optString("sha256", "").trim().lowercase(),
-                    sizeBytes = obj.optLong("size_bytes", 0L),
-                    notes = obj.optString("notes", ""),
-                    releasePageUrl = obj.optString("release_url", "https://github.com/$repo/releases"),
-                )
-                return Result.success(info)
+                return Result.success(parseReleaseManifest(jsonText, repo))
             } catch (t: Throwable) {
                 lastError = t
             }
@@ -73,39 +79,10 @@ object AppUpdater {
         val tmpFile = File(updatesDir, "diceframe-${release.versionCode}.apk.tmp")
 
         var lastError: Throwable? = null
-        for (prefix in MIRROR_PREFIXES) {
-            val candidateUrl = if (prefix.isEmpty()) release.apkUrl else "$prefix${release.apkUrl}"
+        for (candidateUrl in buildMirrorCandidates(release.apkUrl)) {
             try {
                 if (tmpFile.exists()) tmpFile.delete()
-                val request = Request.Builder().url(candidateUrl).get().build()
-                HttpClients.defaultClient.newCall(request).execute().use { resp ->
-                    if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code} for $candidateUrl")
-                    val body = resp.body ?: throw IllegalStateException("Empty APK response body")
-                    val total = body.contentLength().takeIf { it > 0 } ?: release.sizeBytes
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    var downloaded = 0L
-
-                    BufferedInputStream(body.byteStream(), 64 * 1024).use { input ->
-                        FileOutputStream(tmpFile).use { output ->
-                            val buf = ByteArray(64 * 1024)
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read <= 0) break
-                                output.write(buf, 0, read)
-                                digest.update(buf, 0, read)
-                                downloaded += read
-                                onProgress(downloaded, total)
-                            }
-                        }
-                    }
-
-                    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                    if (release.sha256.isNotBlank() && actualSha != release.sha256) {
-                        tmpFile.delete()
-                        throw SecurityException(HostStrings.t("upd_err_sha"))
-                    }
-                }
-
+                downloadFromCandidate(candidateUrl, tmpFile, release, onProgress)
                 if (targetFile.exists()) targetFile.delete()
                 if (!tmpFile.renameTo(targetFile)) {
                     throw IllegalStateException(HostStrings.t("upd_err_write"))
@@ -116,6 +93,49 @@ object AppUpdater {
             }
         }
         return Result.failure(lastError ?: IllegalStateException(HostStrings.t("upd_err_download")))
+    }
+
+    private fun downloadFromCandidate(
+        candidateUrl: String,
+        tmpFile: File,
+        release: AndroidReleaseInfo,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+    ) {
+        val request = Request.Builder().url(candidateUrl).get().build()
+        HttpClients.defaultClient.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code} for $candidateUrl")
+            val body = resp.body ?: throw IllegalStateException("Empty APK response body")
+            val total = body.contentLength().takeIf { it > 0 } ?: release.sizeBytes
+            val actualSha = streamToFileWithSha256(body.byteStream(), tmpFile, total, onProgress)
+            if (release.sha256.isNotBlank() && actualSha != release.sha256) {
+                tmpFile.delete()
+                throw SecurityException(HostStrings.t("upd_err_sha"))
+            }
+        }
+    }
+
+    private fun streamToFileWithSha256(
+        rawStream: java.io.InputStream,
+        tmpFile: File,
+        totalBytes: Long,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+    ): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var downloaded = 0L
+        BufferedInputStream(rawStream, 64 * 1024).use { input ->
+            FileOutputStream(tmpFile).use { output ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    output.write(buf, 0, read)
+                    digest.update(buf, 0, read)
+                    downloaded += read
+                    onProgress(downloaded, totalBytes)
+                }
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
     }
 
     fun canRequestInstallPackages(context: Context): Boolean {

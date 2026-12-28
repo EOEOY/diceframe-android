@@ -1,0 +1,164 @@
+name: Android CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect-changes:
+    name: Detect embedded runtime changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_sandbox: ${{ steps.filter.outputs.run_sandbox }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whether embedded runtime or sync scripts changed
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "run_sandbox=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            CHANGED=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+          else
+            CHANGED=$(git diff-tree --no-commit-id --name-only -r "$HEAD_SHA")
+          fi
+
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          if echo "$CHANGED" | grep -Eq '^(app/src/main/python/|scripts/sync_core\.py|scripts/test_embedded_local\.py|\.github/workflows/ci\.yml)'; then
+            echo "run_sandbox=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_sandbox=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  python-checks:
+    name: Python checks & audits
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install lint & test tools
+        run: python -m pip install --upgrade pip "ruff>=0.9,<1" "pytest>=8,<10"
+
+      - name: Run Python lint, i18n, hygiene & unit test gate
+        run: python scripts/check_all.py
+
+  android-checks:
+    name: Android Kotlin checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13 (Chaquopy plugin validation)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Compile Kotlin, run JVM unit tests, Android Lint & detekt
+        run: |
+          gradle :app:compileDebugKotlin :app:testDebugUnitTest :app:lintDebug :app:detekt \
+            -PDF_SKIP_CHAQUOPY_PIP=true \
+            -x findDebugPythonCommand \
+            -x generateDebugPythonProxies \
+            -x generateDebugPythonRequirements \
+            -x mergeDebugPythonSources \
+            -x extractDebugPythonBuildPackages \
+            --no-daemon --stacktrace
+
+      - name: Upload Kotlin check reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-check-reports
+          path: |
+            app/build/reports/lint-results-debug.*
+            app/build/reports/detekt/
+            app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  sandbox-smoke:
+    name: Embedded sandbox smoke
+    needs: [detect-changes, python-checks]
+    if: needs.detect-changes.outputs.run_sandbox == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout diceframe-android
+        uses: actions/checkout@v4
+
+      - name: Checkout DiceFrame core (main)
+        uses: actions/checkout@v4
+        with:
+          repository: diceframe/diceframe
+          ref: main
+          path: core-src
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node.js (when static-v3 needs build)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: core-src/frontend-v3/package-lock.json
+
+      - name: Ensure built frontend-v3 exists
+        run: |
+          if [ ! -f core-src/static-v3/index.html ]; then
+            cd core-src/frontend-v3
+            npm ci
+            npm run build
+          fi
+
+      - name: Sync bundle & run 8-point embedded Android sandbox smoke test
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r core-src/requirements.txt
+          python3 scripts/sync_core.py --source core-src
+          python3 scripts/test_embedded_local.py --source core-src --skip-sync

@@ -6,4 +6,6 @@
     <string name="notif_title">DiceFrame Lokale Engine aktiv</string>
     <string name="notif_text_starting">Lokale DiceFrame-Engine wird gestartet…</string>
     <string name="notif_text_ready">Lokaler Server bereit: %1$s</string>
+    <string name="nfc_hce_service_desc">DiceFrame NFC Tippen-zum-Teilen</string>
+    <string name="nfc_hce_aid_group_desc">DiceFrame Charakterkarten- &amp; Einladungsübertragung</string>
 </resources>

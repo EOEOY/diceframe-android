@@ -6,4 +6,6 @@
     <string name="notif_title">DiceFrame 本地引擎运行中</string>
     <string name="notif_text_starting">正在启动本地 DiceFrame 引擎…</string>
     <string name="notif_text_ready">本机服务已就绪：%1$s</string>
+    <string name="nfc_hce_service_desc">DiceFrame NFC 碰一碰传卡</string>
+    <string name="nfc_hce_aid_group_desc">DiceFrame 角色卡与联机邀请传输</string>
 </resources>
