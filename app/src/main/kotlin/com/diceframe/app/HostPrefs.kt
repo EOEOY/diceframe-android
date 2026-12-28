@@ -44,6 +44,12 @@ class HostPrefs(context: Context) {
             prefs.edit().putBoolean(KEY_HAPTICS_ENABLED, value).apply()
         }
 
+    var shakeDiceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SHAKE_DICE_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SHAKE_DICE_ENABLED, value).apply()
+        }
+
     var lastWarnedWebViewVersion: String
         get() = prefs.getString(KEY_WEBVIEW_WARNED_VERSION, "") ?: ""
         set(value) {
@@ -151,6 +157,7 @@ class HostPrefs(context: Context) {
         private const val KEY_REMOTE_MODE = "remote_mode"
         private const val KEY_REMOTE_URL = "remote_url"
         private const val KEY_HAPTICS_ENABLED = "haptics_enabled"
+        private const val KEY_SHAKE_DICE_ENABLED = "shake_dice_enabled"
         private const val KEY_INSTALL_ID = "install_id"
         private const val KEY_WEBVIEW_WARNED_VERSION = "webview_warned_version"
         private const val KEY_PAIRED_NODES = "paired_nodes_v1"
