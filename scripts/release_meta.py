@@ -71,7 +71,7 @@ def compute_next_build_rev(
     """
     major, minor, patch = parse_semver_triple(core_version)
     base = compute_version_code_base(core_version)
-    tag_re = re.compile(rf"^v{major}\.{minor}\.{patch}(?:-[A-Za-z0-9.]+)?-android\.(\d+)$")
+    tag_re = re.compile(rf"^v{major}\.{minor}\.{patch}(?:-[A-Za-z0-9.-]+)?-android\.(\d+)$")
 
     max_rev = 0
     for tag in existing_tags:
@@ -193,7 +193,7 @@ def _write_github_outputs(outputs: dict[str, str], output_file: str | None) -> N
 
 
 def _gh_json(endpoint: str) -> Any:
-    res = subprocess.run(["gh", "api", endpoint], capture_output=True, text=True)
+    res = subprocess.run(["gh", "api", endpoint], capture_output=True, encoding="utf-8")
     if res.returncode != 0:
         return None
     return json.loads(res.stdout)
@@ -255,23 +255,34 @@ def _cmd_decide_sync(args: argparse.Namespace) -> int:
     return 0
 
 
-def _collect_existing_android_tags(current_repo: str | None) -> list[str]:
-    tags: set[str] = set()
-    # 1. Local git tags (if fetched)
-    git_res = subprocess.run(["git", "tag", "--list"], capture_output=True, text=True)
-    if git_res.returncode == 0:
-        for line in git_res.stdout.splitlines():
-            t = line.strip()
-            if t:
-                tags.add(t)
-    # 2. GitHub Releases & tags via gh API (covers shallow CI checkouts)
-    if current_repo:
-        releases = _gh_json(f"repos/{current_repo}/releases?per_page=100") or []
-        for rel in releases:
-            if isinstance(rel, dict):
-                t = str(rel.get("tag_name") or "").strip()
-                if t:
-                    tags.add(t)
+def _remote_history(repo: str, collection: str) -> list[dict[str, Any]]:
+    endpoint = f"repos/{repo}/{collection}?per_page=100"
+    try:
+        response = subprocess.run(
+            ["gh", "api", endpoint, "--paginate", "--slurp"],
+            capture_output=True,
+            encoding="utf-8",
+            timeout=60,
+            check=True,
+        )
+        pages = json.loads(response.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise RuntimeError(f"Could not verify Android {collection} history for {repo}; refusing to allocate a revision") from exc
+    if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
+        raise RuntimeError(f"Invalid Android {collection} history for {repo}")
+    rows = [row for page in pages for row in page]
+    field = "tag_name" if collection == "releases" else "name"
+    if any(not isinstance(row, dict) or not isinstance(row.get(field), str) or not row[field].strip() for row in rows):
+        raise RuntimeError(f"Incomplete Android {collection} history for {repo}")
+    return rows
+
+
+def _collect_existing_android_tags(current_repo: str) -> list[str]:
+    """Use both complete remote histories, even with a shallow checkout."""
+    if not current_repo:
+        raise RuntimeError("Cannot verify Android release history without --current-repo")
+    tags = {row["name"].strip() for row in _remote_history(current_repo, "tags")}
+    tags.update(row["tag_name"].strip() for row in _remote_history(current_repo, "releases"))
     return sorted(tags)
 
 
@@ -281,7 +292,11 @@ def _cmd_core_meta(args: argparse.Namespace) -> int:
     if args.build_rev is not None:
         build_rev = int(args.build_rev)
     else:
-        existing_tags = _collect_existing_android_tags(args.current_repo)
+        try:
+            existing_tags = _collect_existing_android_tags(args.current_repo)
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         build_rev = compute_next_build_rev(core_ver, existing_tags)
     version_code = compute_version_code(core_ver, build_rev)
     sha = subprocess.check_output(

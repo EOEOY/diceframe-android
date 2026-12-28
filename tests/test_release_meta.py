@@ -106,3 +106,40 @@ def test_select_upstream_sync_target_priority_and_filtering() -> None:
         False,
         False,
     )
+
+
+def test_release_revision_requires_complete_remote_history(monkeypatch):
+    import json
+    from subprocess import CompletedProcess
+
+    releases = [[{"tag_name": "v5.0.8-android.17"}], [{"tag_name": "v5.0.8-android.21"}]]
+    tags = [[{"name": "v5.0.8-rc-test.1-android.22"}]]
+
+    def run(command, **kwargs):
+        assert "--paginate" in command and "--slurp" in command
+        assert kwargs["encoding"] == "utf-8"
+        return CompletedProcess(command, 0, json.dumps(tags if "/tags?" in command[2] else releases), "")
+
+    monkeypatch.setattr(release_meta.subprocess, "run", run)
+    history = release_meta._collect_existing_android_tags("diceframe/diceframe-android")
+    assert release_meta.compute_next_build_rev("5.0.8", history) == 23
+
+    from subprocess import CalledProcessError
+
+    def unavailable(command, **kwargs):
+        raise CalledProcessError(1, command, stderr="unavailable")
+
+    monkeypatch.setattr(release_meta.subprocess, "run", unavailable)
+    with pytest.raises(RuntimeError, match="history"):
+        release_meta._collect_existing_android_tags("diceframe/diceframe-android")
+
+
+def test_publishing_workflow_serializes_all_publish_triggers():
+    config = (Path(__file__).resolve().parents[1] / ".github/workflows/build-android.yml").read_text()
+    import re
+
+    assert re.search(
+        r"^concurrency:\n(?: +#[^\n]*\n)*  group: diceframe-android-release\n  cancel-in-progress: false$",
+        config,
+        re.MULTILINE,
+    )

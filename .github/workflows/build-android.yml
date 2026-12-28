@@ -31,7 +31,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-apk-build-${{ github.event_name }}
+  # All release entry points share the same revision history.
+  group: diceframe-android-release
   cancel-in-progress: false
 
 jobs:
@@ -155,6 +156,7 @@ jobs:
         id: signing
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PUBLISH_RELEASE: ${{ needs.check-upstream.outputs.publish_release }}
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
             printf '%s' "$KEYSTORE_B64" | tr -d '\r\n' | base64 --decode > "${{ runner.temp }}/diceframe-signing.p12"
@@ -162,6 +164,10 @@ jobs:
             echo "path=${{ runner.temp }}/diceframe-signing.p12" >> "$GITHUB_OUTPUT"
             echo "Stable release signing enabled."
           else
+            if [ "$PUBLISH_RELEASE" = "true" ]; then
+              echo "::error::Publishing an Android release requires the configured signing keystore."
+              exit 1
+            fi
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             echo "No ANDROID_KEYSTORE_BASE64 secret configured; falling back to ephemeral debug signing."
           fi
