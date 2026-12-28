@@ -3,6 +3,7 @@ package com.diceframe.app
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Dialog
 import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -82,6 +83,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     private lateinit var bridgeHost: AndroidBridgeHost
     private var shakeTestProgress: DfSheetDialog.ProgressHandle? = null
     private var nfcSessionProgress: DfSheetDialog.ProgressHandle? = null
+    private var controlCenterDialog: Dialog? = null
     private var legacyCompatScriptHandler: ScriptHandler? = null
     private val pageThemeScript by lazy { assets.open("webview-theme.js").bufferedReader().use { it.readText() } }
 
@@ -460,6 +462,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     private fun applyDynamicSystemBarTheme(bgHex: String, isLight: Boolean) {
         val parsed = runCatching { Color.parseColor(bgHex) }.getOrNull() ?: return
         pageIsLight = isLight
+        DfSheetDialog.setPageTheme(isLight)
         rootContainer.setBackgroundColor(parsed)
         floatingControlButton.applyPageTheme(isLight)
         WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -1105,7 +1108,14 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
 
     // --- Control Center Sheet ---
 
+    private fun dismissControlCenter() {
+        val dialog = controlCenterDialog
+        controlCenterDialog = null
+        runCatching { dialog?.dismiss() }
+    }
+
     private fun showControlCenter() {
+        dismissControlCenter()
         val subtitle = if (hostPrefs.isRemoteMode) {
             HostStrings.t("cc_sub_remote", hostPrefs.remoteUrl)
         } else {
@@ -1120,107 +1130,143 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             "v${BuildConfig.VERSION_NAME}"
         }
 
-        val primaryCards = listOf(
-            DfSheetDialog.ActionItem(
-                title = "扫一扫 · 配对 / 加入对局",
-                subtitle = "识别电脑配对码、联机邀请码、P2P 房间码或相册截图",
-                badge = "QR",
-                accent = true,
-            ) { launchQrScanner() },
-            DfSheetDialog.ActionItem(
-                title = HostStrings.t("cc_handoff_title"),
-                subtitle = HostStrings.t("cc_handoff_sub"),
-                badge = HostStrings.t("cc_handoff_badge"),
-                accent = true,
-            ) { openUnifiedHandoffPage() },
-            DfSheetDialog.ActionItem(
-                title = HostStrings.t("cc_update_title"),
-                subtitle = if (hasNew && foundUpdate != null) {
-                    HostStrings.t("cc_update_sub_new", foundUpdate.versionName)
-                } else {
-                    HostStrings.t("cc_update_sub_default")
+        val connectSection = DfSheetDialog.ControlSection(
+            title = HostStrings.t("cc_section_connect"),
+            rows = listOf(
+                DfSheetDialog.ActionItem(
+                    title = HostStrings.t("cc_scan_title"),
+                    subtitle = HostStrings.t("cc_scan_sub"),
+                    badge = HostStrings.t("cc_scan_badge"),
+                    accent = true,
+                    closePanelOnClick = true,
+                ) { launchQrScanner() },
+                DfSheetDialog.ActionItem(
+                    title = HostStrings.t("cc_handoff_title"),
+                    subtitle = HostStrings.t("cc_handoff_sub"),
+                    badge = HostStrings.t("cc_handoff_badge"),
+                    accent = true,
+                    closePanelOnClick = true,
+                ) { openUnifiedHandoffPage() },
+            ),
+            tiles = listOf(
+                DfSheetDialog.TileItem(
+                    title = if (hostPrefs.isRemoteMode) HostStrings.t("cc_tile_back_local") else HostStrings.t("cc_tile_remote"),
+                    subtitle = if (hostPrefs.isRemoteMode) HostStrings.t("cc_tile_back_local_sub") else HostStrings.t("cc_tile_remote_sub"),
+                    closePanelOnClick = hostPrefs.isRemoteMode,
+                ) {
+                    if (hostPrefs.isRemoteMode) {
+                        hostPrefs.isRemoteMode = false
+                        loadedOrigin = ""
+                        ServerStateBus.subscribe(stateListener)
+                        DiceFrameService.start(this)
+                    } else {
+                        promptRemoteUrlDialog()
+                    }
                 },
-                badge = updateBadge,
-                accent = hasNew,
-            ) { checkForApkUpdate(silent = false) },
+                DfSheetDialog.TileItem(
+                    title = HostStrings.t("cc_tile_paired"),
+                    subtitle = HostStrings.t("cc_tile_paired_sub", hostPrefs.listPairedNodes().size),
+                ) { showPairedNodesSheet() },
+            ),
         )
 
-        val quickTiles = listOf(
-            DfSheetDialog.TileItem(
-                title = if (hostPrefs.isRemoteMode) HostStrings.t("cc_tile_back_local") else HostStrings.t("cc_tile_remote"),
-                subtitle = if (hostPrefs.isRemoteMode) HostStrings.t("cc_tile_back_local_sub") else HostStrings.t("cc_tile_remote_sub"),
-            ) {
-                if (hostPrefs.isRemoteMode) {
+        val deviceSection = DfSheetDialog.ControlSection(
+            title = HostStrings.t("cc_section_device"),
+            tiles = listOf(
+                DfSheetDialog.TileItem(
+                    title = HostStrings.t("cc_tile_haptics"),
+                    subtitle = if (hapticsManager.isEnabled) {
+                        HostStrings.t("cc_tile_haptics_on", hapticsManager.tier.wireValue)
+                    } else {
+                        HostStrings.t("cc_tile_haptics_off")
+                    },
+                ) { showHapticsTestSheet() },
+                DfSheetDialog.TileItem(
+                    title = HostStrings.t("cc_tile_shake"),
+                    subtitle = when {
+                        !shakeDiceDetector.isHardwareAvailable -> HostStrings.t("cc_tile_shake_no_sensor")
+                        hostPrefs.shakeDiceEnabled -> HostStrings.t("cc_tile_shake_on")
+                        else -> HostStrings.t("cc_tile_shake_off")
+                    },
+                ) { showShakeDiceSheet() },
+                DfSheetDialog.TileItem(
+                    title = HostStrings.t("cc_tile_nfc"),
+                    subtitle = when {
+                        !nfcController.isSupported -> HostStrings.t("cc_tile_nfc_unsupported")
+                        !nfcController.isEnabled -> HostStrings.t("cc_tile_nfc_disabled")
+                        else -> HostStrings.t("cc_tile_nfc_ready")
+                    },
+                ) { showNfcToolsSheet() },
+                DfSheetDialog.TileItem(
+                    title = HostStrings.t("cc_tile_cards"),
+                    subtitle = HostStrings.t("cc_tile_cards_sub"),
+                ) { showLocalCardVaultSheet() },
+            ),
+        )
+
+        val systemSection = DfSheetDialog.ControlSection(
+            title = HostStrings.t("cc_section_system"),
+            rows = listOf(
+                DfSheetDialog.ActionItem(
+                    title = HostStrings.t("cc_update_title"),
+                    subtitle = if (hasNew && foundUpdate != null) {
+                        HostStrings.t("cc_update_sub_new", foundUpdate.versionName)
+                    } else {
+                        HostStrings.t("cc_update_sub_default")
+                    },
+                    badge = updateBadge,
+                    accent = hasNew,
+                ) { checkForApkUpdate(silent = false) },
+            ),
+            tiles = listOf(
+                DfSheetDialog.TileItem(
+                    title = HostStrings.t("cc_tile_webview"),
+                    subtitle = if (webViewHealth.chromeMajor > 0) {
+                        HostStrings.t("cc_tile_webview_status", webViewHealth.chromeMajor, webViewHealth.status.wireValue)
+                    } else {
+                        HostStrings.t("cc_tile_webview_sub")
+                    },
+                ) { showWebViewHealthDialog() },
+                DfSheetDialog.TileItem(
+                    title = HostStrings.t("cc_tile_reload"),
+                    subtitle = HostStrings.t("cc_tile_reload_sub"),
+                    closePanelOnClick = true,
+                ) { webView.reload() },
+                DfSheetDialog.TileItem(
+                    title = HostStrings.t("cc_tile_restart"),
+                    subtitle = HostStrings.t("cc_tile_restart_sub"),
+                    closePanelOnClick = true,
+                ) {
                     hostPrefs.isRemoteMode = false
                     loadedOrigin = ""
                     ServerStateBus.subscribe(stateListener)
-                    DiceFrameService.start(this)
-                } else {
-                    promptRemoteUrlDialog()
-                }
-            },
-            DfSheetDialog.TileItem(
-                title = "HD 触觉反馈",
-                subtitle = if (hapticsManager.isEnabled) "${hapticsManager.tier.wireValue} · 已开" else "已关闭 · 点此试震",
-            ) { showHapticsTestSheet() },
-            DfSheetDialog.TileItem(
-                title = "摇一摇掷骰",
-                subtitle = if (!shakeDiceDetector.isHardwareAvailable) "无传感器" else if (hostPrefs.shakeDiceEnabled) "已开 · 试摇 d20" else "已关闭",
-            ) { showShakeDiceSheet() },
-            DfSheetDialog.TileItem(
-                title = "NFC 碰一碰",
-                subtitle = when {
-                    !nfcController.isSupported -> "设备不支持 NFC"
-                    !nfcController.isEnabled -> "NFC 未开启"
-                    else -> "读卡 / 写卡 / 碰一碰传卡"
+                    DiceFrameService.restart(this)
                 },
-            ) { showNfcToolsSheet() },
-            DfSheetDialog.TileItem(
-                title = "本机角色卡库",
-                subtitle = "查看 / 微信分享本机角色卡",
-            ) { showLocalCardVaultSheet() },
-            DfSheetDialog.TileItem(
-                title = "已配对服务器",
-                subtitle = "共 ${hostPrefs.listPairedNodes().size} 台 · 一键连接",
-            ) { showPairedNodesSheet() },
-            DfSheetDialog.TileItem(
-                title = "WebView 体检",
-                subtitle = if (webViewHealth.chromeMajor > 0) "Chrome ${webViewHealth.chromeMajor} · ${webViewHealth.status.wireValue}" else "查看宿主诊断",
-            ) { showWebViewHealthDialog() },
-            DfSheetDialog.TileItem(
-                title = HostStrings.t("cc_tile_reload"),
-                subtitle = HostStrings.t("cc_tile_reload_sub"),
-            ) { webView.reload() },
-            DfSheetDialog.TileItem(
-                title = HostStrings.t("cc_tile_restart"),
-                subtitle = HostStrings.t("cc_tile_restart_sub"),
-            ) {
-                hostPrefs.isRemoteMode = false
-                loadedOrigin = ""
-                ServerStateBus.subscribe(stateListener)
-                DiceFrameService.restart(this)
-            },
-            DfSheetDialog.TileItem(
-                title = HostStrings.t("cc_tile_reset_ui"),
-                subtitle = HostStrings.t("cc_tile_reset_ui_sub"),
-            ) { confirmResetUiBundle() },
+                DfSheetDialog.TileItem(
+                    title = HostStrings.t("cc_tile_reset_ui"),
+                    subtitle = HostStrings.t("cc_tile_reset_ui_sub"),
+                ) { confirmResetUiBundle() },
+            ),
+            footerRows = listOf(
+                DfSheetDialog.ActionItem(
+                    title = HostStrings.t("cc_logs_title"),
+                    subtitle = HostStrings.t("cc_logs_sub"),
+                    badge = HostStrings.t("cc_logs_badge"),
+                ) { showPythonLogsDialog() },
+            ),
         )
 
-        val logRow = DfSheetDialog.ActionItem(
-            title = HostStrings.t("cc_logs_title"),
-            subtitle = HostStrings.t("cc_logs_sub"),
-            badge = HostStrings.t("cc_logs_badge"),
-        ) { showPythonLogsDialog() }
-
-        DfSheetDialog.showControlCenter(
+        val dialog = DfSheetDialog.showControlCenter(
             activity = this,
             title = HostStrings.t("cc_title"),
             subtitle = subtitle,
-            primaryCards = primaryCards,
-            quickTiles = quickTiles,
-            secondaryRow = logRow,
+            sections = listOf(connectSection, deviceSection, systemSection),
             isLight = pageIsLight,
         )
+        controlCenterDialog = dialog
+        dialog.setOnDismissListener {
+            if (controlCenterDialog === dialog) controlCenterDialog = null
+        }
     }
 
     private fun showShakeDiceSheet() {
@@ -1620,7 +1666,10 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                 title = "已配对服务器",
                 message = "暂无已配对的 DiceFrame 服务器。\n\n可在 PC/服务端设置页生成配对二维码后点击「扫一扫」完成免密配对。",
                 positiveText = "去扫一扫",
-                onPositive = { launchQrScanner() },
+                onPositive = {
+                    dismissControlCenter()
+                    launchQrScanner()
+                },
                 negativeText = HostStrings.t("close"),
             )
             return
@@ -1637,6 +1686,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                     message = "选择对此已配对服务器执行的操作：",
                     positiveText = "连接游玩",
                     onPositive = {
+                        dismissControlCenter()
                         hostPrefs.isRemoteMode = true
                         hostPrefs.remoteUrl = node.baseUrl
                         openRemoteServer(node.baseUrl, forceInjectToken = true)
@@ -1887,6 +1937,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             message = HostStrings.t("reset_ui_body"),
             positiveText = HostStrings.t("reset_ui_confirm"),
             onPositive = {
+                dismissControlCenter()
                 DiceFrameService.resetUiBundle(this)
                 webView.clearCache(true)
                 loadedOrigin = ""
@@ -1923,6 +1974,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                 Toast.makeText(this, HostStrings.t("remote_url_empty"), Toast.LENGTH_SHORT).show()
                 return@showFormSheet
             }
+            dismissControlCenter()
             hostPrefs.isRemoteMode = true
             hostPrefs.remoteUrl = normalized
             openRemoteServer(normalized)
