@@ -81,7 +81,7 @@ class DiceFrameService : Service() {
             val dataDir = dataDirFor(applicationContext)
 
             ServerStateBus.update(
-                ServerSnapshot(phase = ServerPhase.STARTING, message = HostStrings.t("starting_python"))
+                ServerSnapshot(phase = ServerPhase.STARTING, message = HostStrings.t("starting_engine"))
             )
             val py = Python.getInstance()
             val mod = py.getModule("android_server")

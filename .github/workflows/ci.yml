@@ -72,6 +72,9 @@ jobs:
       - name: Run Python lint, i18n, hygiene & unit test gate
         run: python scripts/check_all.py
 
+      - name: Test WebView theme synchronization
+        run: node --test tests/webview-theme.test.cjs
+
   android-checks:
     name: Android Kotlin checks
     runs-on: ubuntu-latest

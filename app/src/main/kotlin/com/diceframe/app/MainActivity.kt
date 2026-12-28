@@ -11,7 +11,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -32,7 +31,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -72,8 +70,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     private lateinit var retryButton: Button
     private lateinit var scanButton: Button
     private lateinit var remoteButton: Button
-    private lateinit var floatingControlButton: FrameLayout
-    private lateinit var floatingUpdateDot: View
+    private lateinit var floatingControlButton: FloatingControlButton
 
     private lateinit var hostPrefs: HostPrefs
     private lateinit var hapticsManager: HapticsManager
@@ -86,6 +83,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     private var shakeTestProgress: DfSheetDialog.ProgressHandle? = null
     private var nfcSessionProgress: DfSheetDialog.ProgressHandle? = null
     private var legacyCompatScriptHandler: ScriptHandler? = null
+    private val pageThemeScript by lazy { assets.open("webview-theme.js").bufferedReader().use { it.readText() } }
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val dimFloatingButtonRunnable = Runnable {
@@ -107,6 +105,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
 
     private var loadedOrigin: String = ""
     private var activeLocalOrigin: String = ""
+    private var pageIsLight = false
     private var pendingPeerRouteHash: String? = null
     @Volatile
     private var availableRelease: AndroidReleaseInfo? = null
@@ -460,7 +459,9 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
 
     private fun applyDynamicSystemBarTheme(bgHex: String, isLight: Boolean) {
         val parsed = runCatching { Color.parseColor(bgHex) }.getOrNull() ?: return
+        pageIsLight = isLight
         rootContainer.setBackgroundColor(parsed)
+        floatingControlButton.applyPageTheme(isLight)
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = isLight
             isAppearanceLightNavigationBars = isLight
@@ -563,39 +564,11 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         overlayView.addView(buttonRow)
         rootContainer.addView(overlayView)
 
-        // Compact draggable dark-gold gear icon floating button with update badge dot
-        floatingControlButton = FrameLayout(this).apply {
+        floatingControlButton = FloatingControlButton(this).apply {
             contentDescription = HostStrings.t("cc_cdesc")
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#CC1B1611"))
-                setStroke(dp(1), Color.parseColor("#88D8AD52"))
-            }
-            elevation = dp(4).toFloat()
             layoutParams = FrameLayout.LayoutParams(dp(42), dp(42), Gravity.CENTER_VERTICAL or Gravity.END).apply {
                 marginEnd = dp(10)
             }
-
-            val icon = ImageView(this@MainActivity).apply {
-                setImageResource(R.drawable.ic_settings_gear)
-                scaleType = ImageView.ScaleType.CENTER_INSIDE
-                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
-            }
-            addView(icon)
-
-            floatingUpdateDot = View(this@MainActivity).apply {
-                visibility = View.GONE
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#EF4444"))
-                    setStroke(dp(1), Color.parseColor("#181410"))
-                }
-                layoutParams = FrameLayout.LayoutParams(dp(9), dp(9), Gravity.TOP or Gravity.END).apply {
-                    topMargin = dp(4)
-                    marginEnd = dp(4)
-                }
-            }
-            addView(floatingUpdateDot)
 
             installDraggableClick(this) {
                 hapticsManager.playEvent("select")
@@ -771,6 +744,12 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                val pageOrigin = OriginGuard.normalizeOrigin(url)
+                if (legacyCompatScriptHandler == null && pageOrigin != null &&
+                    pageOrigin == OriginGuard.normalizeOrigin(loadedOrigin)
+                ) {
+                    view?.evaluateJavascript(pageThemeScript, null)
+                }
                 if (hostPrefs.isRemoteMode && !url.isNullOrBlank()) {
                     maybeInjectPairedTokenForRemoteOrigin(url)
                 }
@@ -1240,6 +1219,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             primaryCards = primaryCards,
             quickTiles = quickTiles,
             secondaryRow = logRow,
+            isLight = pageIsLight,
         )
     }
 
@@ -1788,7 +1768,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                     legacyPrefs.edit().putLong(KEY_LAST_UPDATE_CHECK_MS, System.currentTimeMillis()).apply()
                     if (rel.versionCode <= BuildConfig.VERSION_CODE) {
                         availableRelease = null
-                        floatingUpdateDot.visibility = View.GONE
+                        floatingControlButton.showUpdateBadge(false)
                         if (!silent) {
                             DfSheetDialog.showConfirm(
                                 activity = this,
@@ -1799,7 +1779,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                         }
                     } else {
                         availableRelease = rel
-                        floatingUpdateDot.visibility = View.VISIBLE
+                        floatingControlButton.showUpdateBadge(true)
                         val skippedCode = legacyPrefs.getInt(KEY_SKIPPED_VERSION_CODE, 0)
                         if (silent && skippedCode == rel.versionCode) {
                             return@onSuccess
@@ -1985,7 +1965,8 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
      * Re-binds both the AndroidX `WebMessageListener` bridge and an origin-scoped
      * legacy direct-method shim on `window.__DF_ANDROID__` so older WebUI bundles
      * calling `window.__DF_ANDROID__.checkApkUpdate()` / `openHostMenu()` / `getHostInfo()`
-     * continue working seamlessly alongside the M1 `postMessage` protocol.
+     * continue working alongside the `postMessage` protocol. The same origins
+     * receive the page theme observer.
      */
     private fun updateBridgeAllowedOrigins(origins: Set<String>) {
         if (::nativeAudioRecorder.isInitialized && nativeAudioRecorder.isRecording()) {
@@ -2007,7 +1988,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             runCatching { legacyCompatScriptHandler?.remove() }
             legacyCompatScriptHandler = null
             if (origins.isEmpty()) return@runOnUiThread
-            val script = buildLegacyBridgeCompatScript(bridgeHost.buildHostInfoJson().toString())
+            val script = buildLegacyBridgeCompatScript(bridgeHost.buildHostInfoJson().toString()) + "\n" + pageThemeScript
             legacyCompatScriptHandler = runCatching {
                 WebViewCompat.addDocumentStartJavaScript(webView, script, origins)
             }.getOrNull()

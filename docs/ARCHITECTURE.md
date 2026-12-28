@@ -70,13 +70,14 @@ flowchart TB
 | --- | --- | --- |
 | `DiceFrameApp.kt` | `Application` 入口，初始化 Chaquopy `AndroidPlatform` | 稳定 |
 | `MainActivity.kt` | WebView 容器、JS Bridge、悬浮控制中心、远程模式、权限回调、更新弹窗调度 | 存量高复杂度文件（渐进拆出独立协作者） |
+| `FloatingControlButton.kt` | 原生悬浮控制按钮，根据 WebView 的明暗配色更新底色、描边与齿轮图标 | 稳定 |
 | `DiceFrameService.kt` | `dataSync` 前台服务，管理 `AssetExtractor` 与 `android_server.py` 生命周期 | 稳定 |
 | `ServerState.kt` | `ServerPhase` / `ServerSnapshot` / `ServerStateBus` 主线程状态广播 | 稳定 |
 | `AssetExtractor.kt` | 校验 `diceframe_assets.sha256`、流式解压、zip-slip 防护与原子目录切换 | 稳定 |
 | `NativeFileExporter.kt` | Base64 与本地 HTTP 下载导出到 `Download/DiceFrame/` 并触发分享 | 稳定 |
 | `AppUpdater.kt` | 多镜像获取 `android-manifest.json`、流式下载并强制 SHA-256 校验、调起安装器 | 稳定 |
 | `HostStrings.kt` | 五语（`zh-CN`/`en`/`ja`/`de`/`ru`）运行时字典，持久化并跟随 WebView 实时切换 | 稳定（受 `check_i18n.py` 门禁约束） |
-| `DfSheetDialog.kt` | 暗金主题原生底部抽屉、确认弹窗、进度条与日志弹窗构建器 | 存量较大 UI 文件（避免继续混入业务逻辑） |
+| `DfSheetDialog.kt` | 原生底部抽屉、确认弹窗、进度条与日志弹窗构建器。控制中心打开时采用当前 WebView 的明暗配色 | 存量较大 UI 文件（避免继续混入业务逻辑） |
 
 ### Python 运行时与构建脚本
 
@@ -112,6 +113,8 @@ flowchart TB
 | `FileShareCapability` | 原生文件导出、系统分享与外部文件接收（`FileShareBridge` + `NativeFileExporter`） |
 | `ShakeDiceCapability` | 摇一摇掷骰传感器状态机（`ShakeDiceDetector`） |
 | `NfcCapability` | NFC 物理标签读写与 HCE 碰一碰传卡（`NfcController` + `NfcProtocol` + `DiceFrameHceService`） |
+
+`webview-theme.js` 通过宿主现有的来源白名单注入本机与远程 WebView 页面，读取页面的 `--bg-canvas` 并调用 `syncSystemBars`。系统栏、悬浮按钮及随后打开的控制中心共用该明暗状态。
 
 ### 4.2 Chaquopy Kotlin → Python 入口 (`android_server.py`)
 

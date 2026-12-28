@@ -104,6 +104,8 @@ class CoreHostCapabilityTest {
         val r7 = RecordingResponder()
         cap.handle("syncSystemBars", JSONObject().put("bgHex", "#120F0C").put("isLight", false), r7)
         assertEquals("#120F0C" to false, bars)
+        cap.handle("syncSystemBars", JSONObject().put("bgHex", "#F4F1EA").put("isLight", true), RecordingResponder())
+        assertEquals("#F4F1EA" to true, bars)
 
         val r8 = RecordingResponder()
         cap.handle("syncLocale", JSONObject().put("locale", "zh-CN"), r8)
