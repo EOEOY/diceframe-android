@@ -96,7 +96,7 @@ def main() -> int:
                 port=-1,
                 android_version_code=5000801,
                 android_version_name="5.0.8-android.1",
-                update_repo="EOEOY/diceframe-android",
+                update_repo="diceframe/diceframe-android",
             )
         finally:
             if os.link is _deny_link:

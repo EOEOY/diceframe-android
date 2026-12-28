@@ -31,7 +31,7 @@ Android App (com.diceframe.app · Kotlin 薄壳，零游戏业务逻辑)
 ## 固定签名证书（永久覆盖升级）
 
 仓库已在 GitHub Actions Secrets 配置 30 年固定 PKCS#12 签名证书（`ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_ALIAS` / `ANDROID_KEY_PASSWORD`）。
-版本号使用跨仓库单调递增公式：`major * 1_000_000 + minor * 10_000 + patch * 100 + min(run_number, 99)`，未来从 `EOEOY/diceframe-android` 迁至 `diceframe/diceframe-android` 同样可无痛覆盖升级。
+版本号使用跨仓库单调递增公式：`major * 1_000_000 + minor * 10_000 + patch * 100 + min(run_number, 99)`，官方仓库固定在 `diceframe/diceframe-android`，所有正式发版支持原地覆盖升级。
 
 ## 同步 `diceframe/diceframe@main` 与本地验证
 

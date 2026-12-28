@@ -23,7 +23,7 @@ val hasStableKeystore = !keystorePath.isNullOrBlank()
     && !keyPasswordValue.isNullOrBlank()
 
 val updateRepo = (project.findProperty("DF_UPDATE_REPO")?.toString())?.takeIf { it.isNotBlank() }
-    ?: "EOEOY/diceframe-android"
+    ?: "diceframe/diceframe-android"
 val coreVersionProp = (project.findProperty("DF_CORE_VERSION")?.toString())?.takeIf { it.isNotBlank() }
     ?: "0.0.0"
 
