@@ -1,6 +1,7 @@
 package com.diceframe.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HostStringsTest {
@@ -22,5 +23,14 @@ class HostStringsTest {
         assertEquals("Extracting assets (400 files)…", HostStrings.translate(HostStrings.Lang.EN, "extracting_count", 400))
         assertEquals("正在解压资源文件（已处理 400 项）…", HostStrings.translate(HostStrings.Lang.ZH, "extracting_count", 400))
         assertEquals("missing_test_key", HostStrings.translate(HostStrings.Lang.EN, "missing_test_key"))
+    }
+
+    @Test
+    fun startupNamesTheDiceFrameEngineInEveryLocale() {
+        assertEquals("正在启动 DiceFrame 引擎…", HostStrings.translate(HostStrings.Lang.ZH, "starting_engine"))
+        for (lang in HostStrings.Lang.entries) {
+            val message = HostStrings.translate(lang, "starting_engine")
+            assertTrue(message.contains("DiceFrame"))
+        }
     }
 }

@@ -23,8 +23,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 
 /**
- * Unified DiceFrame dark-gold native UI dialog kit matching frontend-v3 aesthetics
- * (#120F0C obsidian canvas, #1A1510 elevated card, #D8AD52 warm gold accents).
+ * DiceFrame native dialogs and a control center that follows the WebView theme.
  *
  * Replaces stock Android AlertDialogs across MainActivity and NativeFileExporter:
  * - showActionSheet : bottom sheet list menu
@@ -89,6 +88,41 @@ object DfSheetDialog {
     private const val COLOR_DANGER = "#F87171"
     private const val COLOR_DANGER_BG = "#2BF87171"
 
+    private data class SheetColors(
+        val surface: String = COLOR_SURFACE,
+        val card: String = COLOR_CARD,
+        val accentCard: String = COLOR_CARD_ACCENT,
+        val border: String = COLOR_BORDER,
+        val tileAccentBorder: String = COLOR_BORDER_GOLD,
+        val rowAccentBorder: String = "#66D8AD52",
+        val accentText: String = COLOR_GOLD,
+        val accentBadge: String = COLOR_GOLD_SOFT,
+        val primaryText: String = COLOR_TEXT_PRIMARY,
+        val secondaryText: String = COLOR_TEXT_SECONDARY,
+        val dangerText: String = COLOR_DANGER,
+        val dangerBadge: String = COLOR_DANGER_BG,
+        val handle: String = "#4A4034",
+        val closeButton: String = "#1F1A14",
+    )
+
+    private val darkSheetColors = SheetColors()
+    private val lightSheetColors = SheetColors(
+        surface = "#FFF9EE",
+        card = "#FFFCF5",
+        accentCard = "#F4E6CF",
+        border = "#DED1BD",
+        tileAccentBorder = "#B29467",
+        rowAccentBorder = "#C0A579",
+        accentText = "#694211",
+        accentBadge = "#EAD4AE",
+        primaryText = "#282018",
+        secondaryText = "#635340",
+        dangerText = "#9B2929",
+        dangerBadge = "#F8DEDA",
+        handle = "#A08D72",
+        closeButton = "#F1E8D8",
+    )
+
     data class TileItem(
         val title: String,
         val subtitle: String = "",
@@ -106,14 +140,16 @@ object DfSheetDialog {
         primaryCards: List<ActionItem>,
         quickTiles: List<TileItem>,
         secondaryRow: ActionItem? = null,
+        isLight: Boolean = false,
     ): Dialog {
+        val colors = if (isLight) lightSheetColors else darkSheetColors
         val dialog = createSheetDialog(activity)
-        val root = createSheetRoot(activity, title, subtitle)
+        val root = createSheetRoot(activity, title, subtitle, colors)
 
         val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
 
         for (card in primaryCards) {
-            body.addView(buildRowCard(activity, card) {
+            body.addView(buildRowCard(activity, card, colors) {
                 dialog.dismiss()
                 card.onClick()
             })
@@ -137,7 +173,7 @@ object DfSheetDialog {
                     ).apply { bottomMargin = dp(activity, 8) }
                 }
                 val left = quickTiles[i]
-                row.addView(buildTileCard(activity, left) {
+                row.addView(buildTileCard(activity, left, colors) {
                     dialog.dismiss()
                     left.onClick()
                 }.apply {
@@ -147,7 +183,7 @@ object DfSheetDialog {
                 })
                 if (i + 1 < quickTiles.size) {
                     val right = quickTiles[i + 1]
-                    row.addView(buildTileCard(activity, right) {
+                    row.addView(buildTileCard(activity, right, colors) {
                         dialog.dismiss()
                         right.onClick()
                     }.apply {
@@ -161,7 +197,7 @@ object DfSheetDialog {
         }
 
         if (secondaryRow != null) {
-            body.addView(buildRowCard(activity, secondaryRow) {
+            body.addView(buildRowCard(activity, secondaryRow, colors) {
                 dialog.dismiss()
                 secondaryRow.onClick()
             })
@@ -173,7 +209,7 @@ object DfSheetDialog {
         }
         root.addView(scroll)
 
-        root.addView(buildSecondaryButton(activity, HostStrings.t("close")) {
+        root.addView(buildSecondaryButton(activity, HostStrings.t("close"), colors) {
             dialog.dismiss()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -188,15 +224,15 @@ object DfSheetDialog {
         return dialog
     }
 
-    private fun buildTileCard(activity: Activity, tile: TileItem, onTap: () -> Unit): View {
+    private fun buildTileCard(activity: Activity, tile: TileItem, colors: SheetColors, onTap: () -> Unit): View {
         return LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
-                setColor(Color.parseColor(if (tile.accent) COLOR_CARD_ACCENT else COLOR_CARD))
+                setColor(Color.parseColor(if (tile.accent) colors.accentCard else colors.card))
                 cornerRadius = dp(activity, 13).toFloat()
                 setStroke(
                     dp(activity, 1),
-                    Color.parseColor(if (tile.accent) COLOR_BORDER_GOLD else COLOR_BORDER),
+                    Color.parseColor(if (tile.accent) colors.tileAccentBorder else colors.border),
                 )
             }
             setPadding(dp(activity, 12), dp(activity, 11), dp(activity, 12), dp(activity, 11))
@@ -212,7 +248,7 @@ object DfSheetDialog {
                 text = tile.title
                 textSize = 13.5f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor(if (tile.accent) COLOR_GOLD else COLOR_TEXT_PRIMARY))
+                setTextColor(Color.parseColor(if (tile.accent) colors.accentText else colors.primaryText))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
@@ -221,9 +257,9 @@ object DfSheetDialog {
                 topLine.addView(TextView(activity).apply {
                     text = tile.badge
                     textSize = 10f
-                    setTextColor(Color.parseColor(COLOR_GOLD))
+                    setTextColor(Color.parseColor(colors.accentText))
                     background = GradientDrawable().apply {
-                        setColor(Color.parseColor(COLOR_GOLD_SOFT))
+                        setColor(Color.parseColor(colors.accentBadge))
                         cornerRadius = dp(activity, 6).toFloat()
                     }
                     setPadding(dp(activity, 6), dp(activity, 2), dp(activity, 6), dp(activity, 2))
@@ -235,7 +271,7 @@ object DfSheetDialog {
                 addView(TextView(activity).apply {
                     text = tile.subtitle
                     textSize = 11f
-                    setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+                    setTextColor(Color.parseColor(colors.secondaryText))
                     setPadding(0, dp(activity, 4), 0, 0)
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
@@ -659,20 +695,25 @@ object DfSheetDialog {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
     }
 
-    private fun createSheetRoot(activity: Activity, title: String, subtitle: String): LinearLayout {
+    private fun createSheetRoot(
+        activity: Activity,
+        title: String,
+        subtitle: String,
+        colors: SheetColors = darkSheetColors,
+    ): LinearLayout {
         return LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
-                setColor(Color.parseColor(COLOR_SURFACE))
+                setColor(Color.parseColor(colors.surface))
                 val r = dp(activity, 20).toFloat()
                 cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
-                setStroke(dp(activity, 1), Color.parseColor(COLOR_BORDER))
+                setStroke(dp(activity, 1), Color.parseColor(colors.border))
             }
             setPadding(dp(activity, 18), dp(activity, 10), dp(activity, 18), dp(activity, 20))
 
             addView(View(activity).apply {
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#4A4034"))
+                    setColor(Color.parseColor(colors.handle))
                     cornerRadius = dp(activity, 3).toFloat()
                 }
                 layoutParams = LinearLayout.LayoutParams(dp(activity, 38), dp(activity, 4)).apply {
@@ -685,7 +726,7 @@ object DfSheetDialog {
                 text = title
                 textSize = 16.5f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor(COLOR_GOLD))
+                setTextColor(Color.parseColor(colors.accentText))
                 setPadding(dp(activity, 2), 0, dp(activity, 2), dp(activity, 2))
             })
 
@@ -694,7 +735,7 @@ object DfSheetDialog {
                     text = subtitle
                     textSize = 12f
                     setLineSpacing(dp(activity, 2).toFloat(), 1f)
-                    setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+                    setTextColor(Color.parseColor(colors.secondaryText))
                     setPadding(dp(activity, 2), dp(activity, 2), dp(activity, 2), dp(activity, 12))
                 })
             } else {
@@ -807,17 +848,18 @@ object DfSheetDialog {
     private fun buildSecondaryButton(
         activity: Activity,
         label: String,
+        colors: SheetColors = darkSheetColors,
         onClick: () -> Unit,
     ): TextView {
         return TextView(activity).apply {
             text = label
             textSize = 13.5f
             gravity = Gravity.CENTER
-            setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+            setTextColor(Color.parseColor(colors.secondaryText))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#1F1A14"))
+                setColor(Color.parseColor(colors.closeButton))
                 cornerRadius = dp(activity, 12).toFloat()
-                setStroke(dp(activity, 1), Color.parseColor(COLOR_BORDER))
+                setStroke(dp(activity, 1), Color.parseColor(colors.border))
             }
             setPadding(dp(activity, 14), dp(activity, 11), dp(activity, 14), dp(activity, 11))
             isClickable = true
@@ -826,16 +868,21 @@ object DfSheetDialog {
         }
     }
 
-    private fun buildRowCard(activity: Activity, item: ActionItem, onTap: () -> Unit): View {
+    private fun buildRowCard(
+        activity: Activity,
+        item: ActionItem,
+        colors: SheetColors = darkSheetColors,
+        onTap: () -> Unit,
+    ): View {
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = GradientDrawable().apply {
-                setColor(Color.parseColor(if (item.accent) COLOR_CARD_ACCENT else COLOR_CARD))
+                setColor(Color.parseColor(if (item.accent) colors.accentCard else colors.card))
                 cornerRadius = dp(activity, 12).toFloat()
                 setStroke(
                     dp(activity, 1),
-                    Color.parseColor(if (item.accent) "#66D8AD52" else COLOR_BORDER),
+                    Color.parseColor(if (item.accent) colors.rowAccentBorder else colors.border),
                 )
             }
             setPadding(dp(activity, 14), dp(activity, 11), dp(activity, 14), dp(activity, 11))
@@ -861,9 +908,9 @@ object DfSheetDialog {
             setTextColor(
                 Color.parseColor(
                     when {
-                        item.danger -> COLOR_DANGER
-                        item.accent -> COLOR_GOLD
-                        else -> COLOR_TEXT_PRIMARY
+                        item.danger -> colors.dangerText
+                        item.accent -> colors.accentText
+                        else -> colors.primaryText
                     }
                 )
             )
@@ -876,7 +923,7 @@ object DfSheetDialog {
             val subTv = TextView(activity).apply {
                 text = item.subtitle
                 textSize = 11.5f
-                setTextColor(Color.parseColor(COLOR_TEXT_SECONDARY))
+                setTextColor(Color.parseColor(colors.secondaryText))
                 setPadding(0, dp(activity, 2), 0, 0)
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
@@ -889,9 +936,9 @@ object DfSheetDialog {
             val badgeTv = TextView(activity).apply {
                 text = item.badge
                 textSize = 11f
-                setTextColor(Color.parseColor(if (item.danger) COLOR_DANGER else COLOR_GOLD))
+                setTextColor(Color.parseColor(if (item.danger) colors.dangerText else colors.accentText))
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor(if (item.danger) COLOR_DANGER_BG else COLOR_GOLD_SOFT))
+                    setColor(Color.parseColor(if (item.danger) colors.dangerBadge else colors.accentBadge))
                     cornerRadius = dp(activity, 8).toFloat()
                 }
                 setPadding(dp(activity, 8), dp(activity, 3), dp(activity, 8), dp(activity, 3))

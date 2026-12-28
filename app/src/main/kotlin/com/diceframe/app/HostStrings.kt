@@ -88,11 +88,10 @@ object HostStrings {
 
         // Splash & engine lifecycle
         "preparing_env" to tr("正在准备运行环境…", "Preparing runtime environment…", "実行環境を準備しています…", "Laufzeitumgebung wird vorbereitet…", "Подготовка среды запуска…"),
-        "starting_engine" to tr("正在启动本地引擎…", "Starting local engine…", "ローカルエンジンを起動しています…", "Lokale Engine wird gestartet…", "Запуск локального движка…"),
+        "starting_engine" to tr("正在启动 DiceFrame 引擎…", "Starting the DiceFrame engine…", "DiceFrame エンジンを起動しています…", "DiceFrame-Engine wird gestartet…", "Запуск движка DiceFrame…"),
         "verifying_assets" to tr("正在校验 DiceFrame 资源…", "Verifying DiceFrame assets…", "DiceFrame リソースを確認しています…", "DiceFrame-Ressourcen werden geprüft…", "Проверка ресурсов DiceFrame…"),
         "extracting_assets" to tr("正在解压 DiceFrame 核心与前端资源…", "Extracting DiceFrame core & UI assets…", "DiceFrame コアとUIリソースを展開しています…", "DiceFrame-Kern- & UI-Ressourcen werden entpackt…", "Распаковка ядра и ресурсов DiceFrame…"),
         "extracting_count" to tr("正在解压资源文件（已处理 %d 项）…", "Extracting assets (%d files)…", "リソースを展開中 (%d 件処理済み)…", "Ressourcen werden entpackt (%d Dateien)…", "Распаковка ресурсов (%d файлов)…"),
-        "starting_python" to tr("正在启动本地 Python 引擎…", "Starting local Python engine…", "ローカル Python エンジンを起動しています…", "Lokale Python-Engine wird gestartet…", "Запуск встроенного Python-движка…"),
         "engine_ready" to tr("引擎就绪 (%s)", "Engine ready (%s)", "エンジン準備完了 (%s)", "Engine bereit (%s)", "Движок готов (%s)"),
         "engine_stopped" to tr("本地引擎已停止", "Local engine stopped", "ローカルエンジン停止", "Lokale Engine gestoppt", "Локальный движок остановлен"),
         "engine_failed" to tr("本地引擎启动失败：%s", "Local engine failed to start: %s", "ローカルエンジンの起動に失敗しました: %s", "Lokale Engine konnte nicht gestartet werden: %s", "Не удалось запустить локальный движок: %s"),

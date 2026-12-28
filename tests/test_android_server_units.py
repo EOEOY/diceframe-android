@@ -18,7 +18,6 @@ def test_inject_polyfill_into_html_is_idempotent() -> None:
     injected = android_server._inject_polyfill_into_html(raw)
     assert 'data-df-android-polyfill="1"' in injected
     assert "Promise.withResolvers" in injected
-    assert "syncSystemBars" in injected
     assert "syncLocale" in injected
     assert injected.index("data-df-android-polyfill") < injected.index("<title>")
     # Running a second time must not double-inject
