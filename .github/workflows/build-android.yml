@@ -16,6 +16,11 @@ on:
         type: boolean
         required: false
         default: false
+      prerelease:
+        description: "Mark GitHub Release as Pre-release (never overrides Latest stable)"
+        type: boolean
+        required: false
+        default: false
   repository_dispatch:
     types: [diceframe-core-updated]
   schedule:
@@ -42,6 +47,7 @@ jobs:
       diceframe_repo: ${{ steps.decide.outputs.diceframe_repo }}
       diceframe_ref: ${{ steps.decide.outputs.diceframe_ref }}
       publish_release: ${{ steps.decide.outputs.publish_release }}
+      is_prerelease: ${{ steps.decide.outputs.is_prerelease }}
     steps:
       - name: Determine whether to build and release
         id: decide
@@ -51,6 +57,7 @@ jobs:
           INPUT_REPO: ${{ github.event.client_payload.diceframe_repo || github.event.inputs.diceframe_repo || 'diceframe/diceframe' }}
           INPUT_REF: ${{ github.event.client_payload.diceframe_ref || github.event.inputs.diceframe_ref || 'main' }}
           INPUT_PUBLISH: ${{ github.event.inputs.publish_release || github.event.client_payload.publish_release || 'false' }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease || github.event.client_payload.is_prerelease || 'false' }}
           CURRENT_REPO: ${{ github.repository }}
         run: |
           python3 - <<'PY'
@@ -63,68 +70,90 @@ jobs:
           repo = os.environ["INPUT_REPO"]
           ref = os.environ["INPUT_REF"]
           publish = str(os.environ["INPUT_PUBLISH"]).lower() == "true"
+          prerelease = str(os.environ["INPUT_PRERELEASE"]).lower() == "true" or ("-" in ref and ref.startswith("v"))
           current_repo = os.environ["CURRENT_REPO"]
 
-          def write_out(should: bool, target_repo: str, target_ref: str, pub: bool) -> None:
+          def write_out(should: bool, target_repo: str, target_ref: str, pub: bool, pre: bool) -> None:
               with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
                   fh.write(f"should_build={'true' if should else 'false'}\n")
                   fh.write(f"diceframe_repo={target_repo}\n")
                   fh.write(f"diceframe_ref={target_ref}\n")
                   fh.write(f"publish_release={'true' if pub else 'false'}\n")
+                  fh.write(f"is_prerelease={'true' if pre else 'false'}\n")
 
           if event == "repository_dispatch":
-              write_out(True, repo, ref, True)
+              write_out(True, repo, ref, True, prerelease)
               raise SystemExit(0)
 
           if event != "schedule":
-              write_out(True, repo, ref, publish)
+              write_out(True, repo, ref, publish, prerelease)
               raise SystemExit(0)
 
-          # Scheduled sync: compare latest stable release of diceframe/diceframe with our latest manifest
+          # Scheduled sync: track both latest stable release and latest pre-release of diceframe/diceframe
           def gh_json(endpoint: str):
-              res = subprocess.run(
-                  ["gh", "api", endpoint],
-                  capture_output=True,
-                  text=True,
-              )
+              res = subprocess.run(["gh", "api", endpoint], capture_output=True, text=True)
               if res.returncode != 0:
                   return None
               return json.loads(res.stdout)
 
-          upstream = gh_json(f"repos/{repo}/releases/latest")
-          if not isinstance(upstream, dict):
-              print("No upstream stable release found; skipping scheduled build.")
-              write_out(False, repo, ref, False)
-              raise SystemExit(0)
-
-          upstream_tag = str(upstream.get("tag_name") or "").strip()
-          upstream_ver = upstream_tag.lstrip("v")
-          if not upstream_ver or upstream_tag.startswith("ui-v"):
-              print(f"Skipping non-core upstream tag: {upstream_tag}")
-              write_out(False, repo, ref, False)
-              raise SystemExit(0)
-
-          current_core_ver = ""
-          android_rel = gh_json(f"repos/{current_repo}/releases/latest")
-          if isinstance(android_rel, dict):
-              for asset in android_rel.get("assets") or []:
+          def read_manifest_core_version(release_obj: dict) -> str:
+              for asset in release_obj.get("assets") or []:
                   if asset.get("name") == "android-manifest.json":
                       dl_url = asset.get("browser_download_url")
                       if dl_url:
                           try:
                               with urllib.request.urlopen(dl_url, timeout=15) as resp:
-                                  manifest = json.loads(resp.read().decode("utf-8"))
-                                  current_core_ver = str(manifest.get("core_version") or "").strip()
+                                  data = json.loads(resp.read().decode("utf-8"))
+                                  return str(data.get("core_version") or "").strip()
                           except Exception as exc:
-                              print(f"Warning: failed to read current manifest: {exc}")
+                              print(f"Warning: failed to read manifest: {exc}")
+              return ""
 
-          print(f"Upstream latest core: {upstream_ver} (tag {upstream_tag}); current Android core: {current_core_ver or '(none)'}")
-          if current_core_ver == upstream_ver:
-              print("Android release is already up to date with upstream core.")
-              write_out(False, repo, upstream_tag, False)
-          else:
-              print(f"New upstream core {upstream_tag} detected! Triggering signed Android release build.")
-              write_out(True, repo, upstream_tag, True)
+          upstream_list = gh_json(f"repos/{repo}/releases?per_page=15") or []
+          android_list = gh_json(f"repos/{current_repo}/releases?per_page=20") or []
+
+          built_stable_versions: set[str] = set()
+          built_all_versions: set[str] = set()
+          for rel in android_list:
+              if not isinstance(rel, dict) or rel.get("draft"):
+                  continue
+              cv = read_manifest_core_version(rel)
+              if cv:
+                  built_all_versions.add(cv)
+                  if not rel.get("prerelease"):
+                      built_stable_versions.add(cv)
+
+          latest_stable = None
+          latest_preview = None
+          for rel in upstream_list:
+              if not isinstance(rel, dict) or rel.get("draft"):
+                  continue
+              tag = str(rel.get("tag_name") or "").strip()
+              if not tag.startswith("v") or tag.startswith("ui-v"):
+                  continue
+              if rel.get("prerelease"):
+                  if latest_preview is None:
+                      latest_preview = (tag, tag.lstrip("v"))
+              else:
+                  if latest_stable is None:
+                      latest_stable = (tag, tag.lstrip("v"))
+
+          print(f"Upstream stable={latest_stable}, preview={latest_preview}; built_stable={sorted(built_stable_versions)}")
+
+          # 1. Prioritize syncing a new stable release first
+          if latest_stable and latest_stable[1] not in built_stable_versions:
+              print(f"New upstream stable {latest_stable[0]} detected -> building stable Android release.")
+              write_out(True, repo, latest_stable[0], True, False)
+              raise SystemExit(0)
+
+          # 2. Otherwise sync a new pre-release as Android Pre-release (never overrides Latest)
+          if latest_preview and latest_preview[1] not in built_all_versions:
+              print(f"New upstream preview {latest_preview[0]} detected -> building Android Pre-release.")
+              write_out(True, repo, latest_preview[0], True, True)
+              raise SystemExit(0)
+
+          print("Android stable and preview releases are both up to date.")
+          write_out(False, repo, ref, False, False)
           PY
 
   build-apk:
@@ -316,13 +345,22 @@ jobs:
           mkdir -p dist-out
           cp "$RAW_APK" "dist-out/$OUT_NAME"
 
-          python3 - "$OUT_NAME" "$VER_CODE" "$VER_NAME" "$CORE_VER" "$CORE_SHA" "$TAG" "$UPDATE_REPO" <<'PY'
+          IS_PRE="${{ needs.check-upstream.outputs.is_prerelease }}"
+          if [[ "$CORE_VER" == *-* ]]; then
+            IS_PRE="true"
+          fi
+          CHANNEL="stable"
+          if [ "$IS_PRE" = "true" ]; then
+            CHANNEL="preview"
+          fi
+
+          python3 - "$OUT_NAME" "$VER_CODE" "$VER_NAME" "$CORE_VER" "$CORE_SHA" "$TAG" "$UPDATE_REPO" "$CHANNEL" "$IS_PRE" <<'PY'
           import hashlib
           import json
           import sys
           from pathlib import Path
 
-          apk_name, ver_code, ver_name, core_ver, core_sha, tag, repo = sys.argv[1:]
+          apk_name, ver_code, ver_name, core_ver, core_sha, tag, repo, channel, is_pre = sys.argv[1:]
           apk_path = Path("dist-out") / apk_name
           h = hashlib.sha256()
           with apk_path.open("rb") as fh:
@@ -332,6 +370,8 @@ jobs:
 
           manifest = {
               "application_id": "com.diceframe.app",
+              "channel": channel,
+              "prerelease": is_pre == "true",
               "version_code": int(ver_code),
               "version_name": ver_name,
               "core_version": core_ver,
@@ -344,7 +384,7 @@ jobs:
               "size_bytes": apk_path.stat().st_size,
               "min_android_sdk": 26,
               "abi": "arm64-v8a",
-              "notes": f"同步自 diceframe/diceframe @ {core_sha} (core v{core_ver})",
+              "notes": f"Synced from diceframe/diceframe @ {core_sha} (core v{core_ver})",
           }
           (Path("dist-out") / "android-manifest.json").write_text(
               json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
@@ -358,6 +398,7 @@ jobs:
           echo "apk_name=$OUT_NAME" >> "$GITHUB_OUTPUT"
           echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
           ls -lh dist-out/
 
       - name: Upload APK & Manifest Artifact
@@ -374,8 +415,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          EXTRA_FLAGS=()
+          TITLE_SUFFIX=""
+          if [ "${{ steps.build.outputs.is_prerelease }}" = "true" ]; then
+            EXTRA_FLAGS+=(--prerelease)
+            TITLE_SUFFIX=" (Preview)"
+          fi
           gh release create "${{ steps.build.outputs.tag }}" \
             "${{ steps.build.outputs.apk_path }}" \
             "${{ steps.build.outputs.manifest_path }}" \
-            --title "DiceFrame Android ${{ steps.build.outputs.version_name }}" \
-            --notes "正式固定签名构建，基于 \`diceframe/diceframe\` @ \`${{ steps.core_meta.outputs.sha }}\` (core v${{ steps.core_meta.outputs.version }})。支持直接覆盖安装升级，完整保留本地存档与配置。"
+            "${EXTRA_FLAGS[@]}" \
+            --title "DiceFrame Android ${{ steps.build.outputs.version_name }}${TITLE_SUFFIX}" \
+            --notes "Signed release synced from \`diceframe/diceframe\` @ \`${{ steps.core_meta.outputs.sha }}\` (core v${{ steps.core_meta.outputs.version }}). Supports in-place upgrade while preserving all local saves and settings."

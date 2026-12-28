@@ -624,18 +624,45 @@ class EmbeddedDiceFrameServer:
             )
         )
 
-        async def _fetch_android_manifest(force: bool = False) -> dict[str, Any] | None:
+        async def _fetch_android_manifest(force: bool = False, channel: str = "stable") -> dict[str, Any] | None:
             repo = self._update_repo.strip()
             if not repo:
                 return None
+            want_preview = channel == "preview"
             now = time.monotonic()
-            if not force and self._cached_manifest is not None and (now - self._cached_manifest_at) < 120.0:
-                return self._cached_manifest
+            cached = self._cached_manifest
+            if (
+                not force
+                and cached is not None
+                and cached.get("_query_channel") == channel
+                and (now - self._cached_manifest_at) < 120.0
+            ):
+                return cached
             import aiohttp
 
             timeout = aiohttp.ClientTimeout(total=6)
             headers = {"User-Agent": "DiceFrame-Android/1.0"}
             async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                if want_preview:
+                    try:
+                        async with session.get(f"https://api.github.com/repos/{repo}/releases?per_page=10") as r:
+                            if r.status == 200:
+                                releases = await r.json(content_type=None)
+                                for rel in releases or []:
+                                    if not isinstance(rel, dict) or rel.get("draft"):
+                                        continue
+                                    for asset in rel.get("assets") or []:
+                                        if asset.get("name") == "android-manifest.json" and asset.get("browser_download_url"):
+                                            async with session.get(asset["browser_download_url"]) as mr:
+                                                if mr.status == 200:
+                                                    data = await mr.json(content_type=None)
+                                                    if isinstance(data, dict) and data.get("version_code"):
+                                                        data["_query_channel"] = channel
+                                                        self._cached_manifest = data
+                                                        self._cached_manifest_at = now
+                                                        return data
+                    except Exception:
+                        pass
                 for tmpl in _ANDROID_MANIFEST_MIRRORS:
                     url = tmpl.format(repo=repo)
                     try:
@@ -643,6 +670,7 @@ class EmbeddedDiceFrameServer:
                             if r.status == 200:
                                 data = await r.json(content_type=None)
                                 if isinstance(data, dict) and data.get("version_code"):
+                                    data["_query_channel"] = channel
                                     self._cached_manifest = data
                                     self._cached_manifest_at = now
                                     return data
@@ -680,7 +708,10 @@ class EmbeddedDiceFrameServer:
 
             if path == "/api/system/update/check":
                 force = request.query.get("force") in ("1", "true", "yes")
-                manifest = await _fetch_android_manifest(force=force)
+                channel = str(request.query.get("channel") or state.get("update_channel") or "stable").strip().lower()
+                if channel not in ("stable", "preview"):
+                    channel = "stable"
+                manifest = await _fetch_android_manifest(force=force, channel=channel)
                 current_label = self._android_version_name or __version__
                 latest_code = int((manifest or {}).get("version_code") or 0)
                 latest_label = str((manifest or {}).get("version_name") or current_label)
