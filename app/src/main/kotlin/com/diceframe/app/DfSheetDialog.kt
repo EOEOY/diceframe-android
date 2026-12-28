@@ -2,6 +2,7 @@ package com.diceframe.app
 
 import android.app.Activity
 import android.app.Dialog
+import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
@@ -23,6 +24,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.appcompat.widget.AppCompatTextView
 
 /**
  * DiceFrame native dialogs and a grouped control center that follow the WebView theme.
@@ -156,7 +158,7 @@ object DfSheetDialog {
 
     data class TileItem(
         val title: String,
-        val subtitle: String = "",
+        val subtitle: () -> String = { "" },
         val badge: String = "",
         val accent: Boolean = false,
         val closePanelOnClick: Boolean = false,
@@ -321,16 +323,33 @@ object DfSheetDialog {
             }
             addView(topLine)
 
-            if (tile.subtitle.isNotBlank()) {
-                addView(TextView(activity).apply {
-                    text = tile.subtitle
-                    textSize = 11f
-                    setTextColor(Color.parseColor(colors.secondaryText))
-                    setPadding(0, dp(activity, 4), 0, 0)
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
-                })
-            }
+            addView(TileSubtitleView(activity, tile.subtitle).apply {
+                textSize = 11f
+                setTextColor(Color.parseColor(colors.secondaryText))
+                setPadding(0, dp(activity, 4), 0, 0)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            })
+        }
+    }
+
+    private class TileSubtitleView(
+        context: Context,
+        private val readSubtitle: () -> String,
+    ) : AppCompatTextView(context) {
+        init {
+            refreshSubtitle()
+        }
+
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+            super.onWindowFocusChanged(hasWindowFocus)
+            if (hasWindowFocus) refreshSubtitle()
+        }
+
+        private fun refreshSubtitle() {
+            val subtitle = readSubtitle()
+            text = subtitle
+            visibility = if (subtitle.isBlank()) View.GONE else View.VISIBLE
         }
     }
 
@@ -342,6 +361,7 @@ object DfSheetDialog {
         subtitle: String = "",
         items: List<ActionItem>,
         footerActionText: String = HostStrings.t("close"),
+        dismissOnItemClick: Boolean = true,
         onFooterAction: (() -> Unit)? = null,
     ): Dialog {
         val colors = currentColors()
@@ -353,7 +373,7 @@ object DfSheetDialog {
         }
         for (item in items) {
             listLayout.addView(buildRowCard(activity, item, colors) {
-                dialog.dismiss()
+                if (dismissOnItemClick) dialog.dismiss()
                 item.onClick()
             })
         }

@@ -1151,7 +1151,9 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             tiles = listOf(
                 DfSheetDialog.TileItem(
                     title = if (hostPrefs.isRemoteMode) HostStrings.t("cc_tile_back_local") else HostStrings.t("cc_tile_remote"),
-                    subtitle = if (hostPrefs.isRemoteMode) HostStrings.t("cc_tile_back_local_sub") else HostStrings.t("cc_tile_remote_sub"),
+                    subtitle = {
+                        if (hostPrefs.isRemoteMode) HostStrings.t("cc_tile_back_local_sub") else HostStrings.t("cc_tile_remote_sub")
+                    },
                     closePanelOnClick = hostPrefs.isRemoteMode,
                 ) {
                     if (hostPrefs.isRemoteMode) {
@@ -1165,7 +1167,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                 },
                 DfSheetDialog.TileItem(
                     title = HostStrings.t("cc_tile_paired"),
-                    subtitle = HostStrings.t("cc_tile_paired_sub", hostPrefs.listPairedNodes().size),
+                    subtitle = { HostStrings.t("cc_tile_paired_sub", hostPrefs.listPairedNodes().size) },
                 ) { showPairedNodesSheet() },
             ),
         )
@@ -1175,31 +1177,37 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             tiles = listOf(
                 DfSheetDialog.TileItem(
                     title = HostStrings.t("cc_tile_haptics"),
-                    subtitle = if (hapticsManager.isEnabled) {
-                        HostStrings.t("cc_tile_haptics_on", hapticsManager.tier.wireValue)
-                    } else {
-                        HostStrings.t("cc_tile_haptics_off")
+                    subtitle = {
+                        if (hapticsManager.isEnabled) {
+                            HostStrings.t("cc_tile_haptics_on", hapticsManager.tier.wireValue)
+                        } else {
+                            HostStrings.t("cc_tile_haptics_off")
+                        }
                     },
                 ) { showHapticsTestSheet() },
                 DfSheetDialog.TileItem(
                     title = HostStrings.t("cc_tile_shake"),
-                    subtitle = when {
-                        !shakeDiceDetector.isHardwareAvailable -> HostStrings.t("cc_tile_shake_no_sensor")
-                        hostPrefs.shakeDiceEnabled -> HostStrings.t("cc_tile_shake_on")
-                        else -> HostStrings.t("cc_tile_shake_off")
+                    subtitle = {
+                        when {
+                            !shakeDiceDetector.isHardwareAvailable -> HostStrings.t("cc_tile_shake_no_sensor")
+                            hostPrefs.shakeDiceEnabled -> HostStrings.t("cc_tile_shake_on")
+                            else -> HostStrings.t("cc_tile_shake_off")
+                        }
                     },
                 ) { showShakeDiceSheet() },
                 DfSheetDialog.TileItem(
                     title = HostStrings.t("cc_tile_nfc"),
-                    subtitle = when {
-                        !nfcController.isSupported -> HostStrings.t("cc_tile_nfc_unsupported")
-                        !nfcController.isEnabled -> HostStrings.t("cc_tile_nfc_disabled")
-                        else -> HostStrings.t("cc_tile_nfc_ready")
+                    subtitle = {
+                        when {
+                            !nfcController.isSupported -> HostStrings.t("cc_tile_nfc_unsupported")
+                            !nfcController.isEnabled -> HostStrings.t("cc_tile_nfc_disabled")
+                            else -> HostStrings.t("cc_tile_nfc_ready")
+                        }
                     },
                 ) { showNfcToolsSheet() },
                 DfSheetDialog.TileItem(
                     title = HostStrings.t("cc_tile_cards"),
-                    subtitle = HostStrings.t("cc_tile_cards_sub"),
+                    subtitle = { HostStrings.t("cc_tile_cards_sub") },
                 ) { showLocalCardVaultSheet() },
             ),
         )
@@ -1221,20 +1229,22 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             tiles = listOf(
                 DfSheetDialog.TileItem(
                     title = HostStrings.t("cc_tile_webview"),
-                    subtitle = if (webViewHealth.chromeMajor > 0) {
-                        HostStrings.t("cc_tile_webview_status", webViewHealth.chromeMajor, webViewHealth.status.wireValue)
-                    } else {
-                        HostStrings.t("cc_tile_webview_sub")
+                    subtitle = {
+                        if (webViewHealth.chromeMajor > 0) {
+                            HostStrings.t("cc_tile_webview_status", webViewHealth.chromeMajor, webViewHealth.status.wireValue)
+                        } else {
+                            HostStrings.t("cc_tile_webview_sub")
+                        }
                     },
                 ) { showWebViewHealthDialog() },
                 DfSheetDialog.TileItem(
                     title = HostStrings.t("cc_tile_reload"),
-                    subtitle = HostStrings.t("cc_tile_reload_sub"),
+                    subtitle = { HostStrings.t("cc_tile_reload_sub") },
                     closePanelOnClick = true,
                 ) { webView.reload() },
                 DfSheetDialog.TileItem(
                     title = HostStrings.t("cc_tile_restart"),
-                    subtitle = HostStrings.t("cc_tile_restart_sub"),
+                    subtitle = { HostStrings.t("cc_tile_restart_sub") },
                     closePanelOnClick = true,
                 ) {
                     hostPrefs.isRemoteMode = false
@@ -1244,7 +1254,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                 },
                 DfSheetDialog.TileItem(
                     title = HostStrings.t("cc_tile_reset_ui"),
-                    subtitle = HostStrings.t("cc_tile_reset_ui_sub"),
+                    subtitle = { HostStrings.t("cc_tile_reset_ui_sub") },
                 ) { confirmResetUiBundle() },
             ),
             footerRows = listOf(
@@ -1674,6 +1684,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             )
             return
         }
+        lateinit var nodesDialog: Dialog
         val items = nodes.map { node ->
             DfSheetDialog.ActionItem(
                 title = node.baseUrl,
@@ -1686,6 +1697,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                     message = "选择对此已配对服务器执行的操作：",
                     positiveText = "连接游玩",
                     onPositive = {
+                        nodesDialog.dismiss()
                         dismissControlCenter()
                         hostPrefs.isRemoteMode = true
                         hostPrefs.remoteUrl = node.baseUrl
@@ -1695,16 +1707,19 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                     onNeutral = {
                         hostPrefs.removePairedNode(node.origin)
                         Toast.makeText(this, "已移除 ${node.origin}", Toast.LENGTH_SHORT).show()
+                        nodesDialog.dismiss()
+                        showPairedNodesSheet()
                     },
                     negativeText = HostStrings.t("cancel"),
                 )
             }
         }
-        DfSheetDialog.showActionSheet(
+        nodesDialog = DfSheetDialog.showActionSheet(
             activity = this,
             title = "已配对服务器",
             subtitle = "设备令牌按精确 Origin 隔离保存",
             items = items,
+            dismissOnItemClick = false,
         )
     }
 
