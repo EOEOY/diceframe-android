@@ -6,12 +6,11 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import okhttp3.Request
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.security.MessageDigest
 
 data class AndroidReleaseInfo(
@@ -39,7 +38,11 @@ object AppUpdater {
         for (prefix in MIRROR_PREFIXES) {
             val candidateUrl = if (prefix.isEmpty()) rawManifestUrl else "$prefix$rawManifestUrl"
             try {
-                val jsonText = httpGetText(candidateUrl, connectTimeoutMs = 10_000, readTimeoutMs = 15_000)
+                val request = Request.Builder().url(candidateUrl).get().build()
+                val jsonText = HttpClients.defaultClient.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code} for $candidateUrl")
+                    resp.body?.string() ?: throw IllegalStateException("Empty manifest body")
+                }
                 val obj = JSONObject(jsonText)
                 val info = AndroidReleaseInfo(
                     versionCode = obj.getInt("version_code"),
@@ -65,7 +68,6 @@ object AppUpdater {
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
     ): Result<File> {
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        // Clean older cached APKs
         updatesDir.listFiles()?.forEach { it.delete() }
         val targetFile = File(updatesDir, "diceframe-${release.versionCode}.apk")
         val tmpFile = File(updatesDir, "diceframe-${release.versionCode}.apk.tmp")
@@ -75,30 +77,33 @@ object AppUpdater {
             val candidateUrl = if (prefix.isEmpty()) release.apkUrl else "$prefix${release.apkUrl}"
             try {
                 if (tmpFile.exists()) tmpFile.delete()
-                val conn = openRedirectedConnection(candidateUrl, connectTimeoutMs = 15_000, readTimeoutMs = 30_000)
-                val total = conn.contentLengthLong.takeIf { it > 0 } ?: release.sizeBytes
-                val digest = MessageDigest.getInstance("SHA-256")
-                var downloaded = 0L
+                val request = Request.Builder().url(candidateUrl).get().build()
+                HttpClients.defaultClient.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code} for $candidateUrl")
+                    val body = resp.body ?: throw IllegalStateException("Empty APK response body")
+                    val total = body.contentLength().takeIf { it > 0 } ?: release.sizeBytes
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    var downloaded = 0L
 
-                BufferedInputStream(conn.inputStream, 64 * 1024).use { input ->
-                    FileOutputStream(tmpFile).use { output ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read <= 0) break
-                            output.write(buf, 0, read)
-                            digest.update(buf, 0, read)
-                            downloaded += read
-                            onProgress(downloaded, total)
+                    BufferedInputStream(body.byteStream(), 64 * 1024).use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                output.write(buf, 0, read)
+                                digest.update(buf, 0, read)
+                                downloaded += read
+                                onProgress(downloaded, total)
+                            }
                         }
                     }
-                }
-                conn.disconnect()
 
-                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                if (release.sha256.isNotBlank() && actualSha != release.sha256) {
-                    tmpFile.delete()
-                    throw SecurityException(HostStrings.t("upd_err_sha"))
+                    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (release.sha256.isNotBlank() && actualSha != release.sha256) {
+                        tmpFile.delete()
+                        throw SecurityException(HostStrings.t("upd_err_sha"))
+                    }
                 }
 
                 if (targetFile.exists()) targetFile.delete()
@@ -143,44 +148,5 @@ object AppUpdater {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(intent)
-    }
-
-    private fun httpGetText(urlStr: String, connectTimeoutMs: Int, readTimeoutMs: Int): String {
-        val conn = openRedirectedConnection(urlStr, connectTimeoutMs, readTimeoutMs)
-        return try {
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private fun openRedirectedConnection(
-        initialUrl: String,
-        connectTimeoutMs: Int,
-        readTimeoutMs: Int,
-    ): HttpURLConnection {
-        var currentUrl = initialUrl
-        for (hop in 0 until 6) {
-            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = connectTimeoutMs
-                readTimeout = readTimeoutMs
-                setRequestProperty("User-Agent", "DiceFrame-Android/${BuildConfig.VERSION_NAME}")
-            }
-            val code = conn.responseCode
-            if (code in 300..399) {
-                val location = conn.getHeaderField("Location")
-                conn.disconnect()
-                if (location.isNullOrBlank()) throw IllegalStateException("Redirect without Location header")
-                currentUrl = URL(URL(currentUrl), location).toString()
-                continue
-            }
-            if (code !in 200..299) {
-                conn.disconnect()
-                throw IllegalStateException("HTTP $code for $currentUrl")
-            }
-            return conn
-        }
-        throw IllegalStateException("Too many redirects for $initialUrl")
     }
 }

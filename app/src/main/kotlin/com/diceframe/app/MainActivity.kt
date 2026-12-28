@@ -74,6 +74,8 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     private lateinit var hostPrefs: HostPrefs
     private lateinit var hapticsManager: HapticsManager
     private lateinit var webViewHealth: WebViewHealthInfo
+    private lateinit var nativeAudioRecorder: NativeAudioRecorder
+    private lateinit var localCardVault: LocalCardVaultBridge
     private lateinit var bridgeHost: AndroidBridgeHost
     private var legacyCompatScriptHandler: ScriptHandler? = null
 
@@ -89,6 +91,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
 
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermission: PermissionRequest? = null
+    private var pendingNativeAudioPermCallback: ((Boolean) -> Unit)? = null
     private var pendingInstallApk: File? = null
     private var pendingJsQrResponder: BridgeResponder? = null
     private var pendingForceTokenOrigin: String? = null
@@ -159,6 +162,9 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         if (req != null) {
             if (granted) req.grant(req.resources) else req.deny()
         }
+        val nativeCb = pendingNativeAudioPermCallback
+        pendingNativeAudioPermCallback = null
+        nativeCb?.invoke(granted)
     }
 
     private val notifPermLauncher = registerForActivityResult(
@@ -178,6 +184,40 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         hostPrefs = HostPrefs(this)
         hapticsManager = HapticsManager(this, hostPrefs)
         webViewHealth = WebViewHealthChecker.inspect(this)
+        localCardVault = LocalCardVaultBridge(
+            dataDir = DiceFrameService.dataDirFor(this),
+            localServerUrlProvider = {
+                val snap = ServerStateBus.current
+                if (snap.phase == ServerPhase.READY && snap.url.isNotBlank()) snap.url else null
+            },
+        )
+        nativeAudioRecorder = NativeAudioRecorder(
+            context = this,
+            ioExecutor = ioExecutor,
+            onLevelUpdate = { level, elapsedMs ->
+                if (::bridgeHost.isInitialized) {
+                    bridgeHost.dispatchEvent(
+                        "audio_level",
+                        JSONObject().apply {
+                            put("level", level)
+                            put("elapsed_ms", elapsedMs)
+                        },
+                    )
+                }
+            },
+            onAutoStopped = { result ->
+                if (::bridgeHost.isInitialized) {
+                    result.onSuccess { audio ->
+                        bridgeHost.dispatchEvent("audio_auto_stopped", audio.toJson())
+                    }.onFailure { err ->
+                        bridgeHost.dispatchEvent(
+                            "audio_auto_stopped",
+                            JSONObject().put("error", err.message ?: "录音自动停止失败"),
+                        )
+                    }
+                }
+            },
+        )
 
         configureImmersiveSystemBars()
         buildLayout()
@@ -195,7 +235,9 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         }
 
         scheduleSilentUpdateCheck()
-        handleIncomingIntent(intent)
+        if (intent != null && !bridgeHost.onNewIntent(intent)) {
+            handleIncomingIntent(intent)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -222,6 +264,9 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     }
 
     override fun onDestroy() {
+        val pendingAudioCb = pendingNativeAudioPermCallback
+        pendingNativeAudioPermCallback = null
+        pendingAudioCb?.invoke(false)
         runCatching { legacyCompatScriptHandler?.remove() }
         legacyCompatScriptHandler = null
         bridgeHost.onDestroy()
@@ -544,6 +589,8 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         CapabilityCatalog.registerAll(
             registry = bridgeHost.registry,
             deps = CapabilityDependencies(
+                activity = this,
+                ioExecutor = ioExecutor,
                 prefs = hostPrefs,
                 haptics = hapticsManager,
                 webViewHealth = webViewHealth,
@@ -558,6 +605,14 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                         pendingJsQrResponder = responder
                         launchQrScanner(title, hint)
                     }
+                },
+                audioRecorder = nativeAudioRecorder,
+                ensureRecordAudioPermission = { onResult ->
+                    ensureNativeRecordAudioPermission(onResult)
+                },
+                localCardVault = localCardVault,
+                onNativeIncomingFile = { payload ->
+                    handleNativeIncomingFile(payload)
                 },
             ),
         )
@@ -995,6 +1050,10 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                 subtitle = if (hapticsManager.isEnabled) "${hapticsManager.tier.wireValue} · 已开" else "已关闭 · 点此试震",
             ) { showHapticsTestSheet() },
             DfSheetDialog.TileItem(
+                title = "本机角色卡库",
+                subtitle = "查看 / 微信分享本机角色卡",
+            ) { showLocalCardVaultSheet() },
+            DfSheetDialog.TileItem(
                 title = "已配对服务器",
                 subtitle = "共 ${hostPrefs.listPairedNodes().size} 台 · 一键连接",
             ) { showPairedNodesSheet() },
@@ -1078,6 +1137,126 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             subtitle = tierLabel,
             items = items,
         )
+    }
+
+    private fun ensureNativeRecordAudioPermission(onResult: (Boolean) -> Unit) {
+        runOnUiThread {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                onResult(true)
+                return@runOnUiThread
+            }
+            val previous = pendingNativeAudioPermCallback
+            pendingNativeAudioPermCallback = onResult
+            previous?.invoke(false)
+            runCatching {
+                audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }.onFailure {
+                val cb = pendingNativeAudioPermCallback
+                pendingNativeAudioPermCallback = null
+                cb?.invoke(false)
+            }
+        }
+    }
+
+    private fun handleNativeIncomingFile(payload: IncomingFilePayload) {
+        val rawText = payload.text?.trim().orEmpty()
+        if (rawText.isEmpty()) {
+            Toast.makeText(this, "已接收外部文件：${payload.filename}", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val parsedObj = runCatching { JSONObject(rawText) }.getOrNull()
+        val charName = parsedObj?.optString("character_name", "")?.trim()
+            ?.ifEmpty { parsedObj.optString("name", "").trim() }
+            .orEmpty()
+        if (parsedObj == null || charName.isEmpty()) {
+            Toast.makeText(this, "已接收外部文件：${payload.filename}", Toast.LENGTH_SHORT).show()
+            return
+        }
+        DfSheetDialog.showConfirm(
+            activity = this,
+            title = "导入角色卡到本机库",
+            message = "收到外部角色卡文件「${payload.filename}」\n角色名：$charName\n\n是否立即保存到手机本机角色卡库？",
+            positiveText = "存入本机库",
+            onPositive = {
+                ioExecutor.execute {
+                    val res = localCardVault.saveCard(parsedObj)
+                    runOnUiThread {
+                        res.onSuccess {
+                            hapticsManager.playEvent("reward")
+                            Toast.makeText(this, "已存入本机角色卡库：$charName", Toast.LENGTH_SHORT).show()
+                        }.onFailure { err ->
+                            Toast.makeText(this, "保存失败：${err.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            },
+            negativeText = HostStrings.t("cancel"),
+        )
+    }
+
+    private fun showLocalCardVaultSheet() {
+        ioExecutor.execute {
+            val result = localCardVault.listCards()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                result.onFailure { err ->
+                    Toast.makeText(this, "读取本机角色卡库失败：${err.message}", Toast.LENGTH_LONG).show()
+                }.onSuccess { listResult ->
+                    val arr = listResult.cards
+                    if (arr.length() == 0) {
+                        DfSheetDialog.showConfirm(
+                            activity = this,
+                            title = "本机角色卡库（空）",
+                            message = "手机本机还没有已保存的角色卡。\n\n在本机引擎建卡，或从微信/QQ 分享角色卡 JSON 给 DiceFrame，即可跨端流转使用。",
+                            positiveText = HostStrings.t("ok"),
+                        )
+                        return@onSuccess
+                    }
+                    val items = mutableListOf<DfSheetDialog.ActionItem>()
+                    for (i in 0 until arr.length()) {
+                        val card = arr.optJSONObject(i) ?: continue
+                        val name = card.optString("character_name", "").ifBlank { "未命名角色" }
+                        val role = listOf(card.optString("race", ""), card.optString("class", ""))
+                            .filter { it.isNotBlank() }
+                            .joinToString(" · ")
+                        val ruleId = card.optString("rule_name", "").ifBlank { card.optString("rule_id", "") }
+                        val cardId = LocalCardVaultBridge.cardIdOf(card)
+                        items.add(
+                            DfSheetDialog.ActionItem(
+                                title = name,
+                                subtitle = listOf(ruleId, role).filter { it.isNotBlank() }.joinToString(" · ")
+                                    .ifBlank { "点击分享到微信/QQ 或管理" },
+                                badge = "分享",
+                            ) {
+                                val safeFile = FileShareBridge.sanitizeFilename("$name.json")
+                                FileShareBridge.shareFileBytes(
+                                    activity = this,
+                                    filename = safeFile,
+                                    mimeType = "application/json",
+                                    bytes = card.toString(2).toByteArray(Charsets.UTF_8),
+                                    chooserTitle = "分享角色卡 · $name",
+                                ).onFailure { err ->
+                                    Toast.makeText(this, "分享失败：${err.message}", Toast.LENGTH_LONG).show()
+                                }
+                                if (cardId.isNotEmpty()) {
+                                    hapticsManager.playEvent("submit")
+                                }
+                            }
+                        )
+                    }
+                    DfSheetDialog.showActionSheet(
+                        activity = this,
+                        title = "本机角色卡库（${items.size} 张）",
+                        subtitle = "来源：${listResult.source} · 点击角色卡直接通过系统分享发给微信/QQ",
+                        items = items,
+                    )
+                }
+            }
+        }
     }
 
     private fun showPairedNodesSheet() {
@@ -1432,6 +1611,9 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
      * continue working seamlessly alongside the M1 `postMessage` protocol.
      */
     private fun updateBridgeAllowedOrigins(origins: Set<String>) {
+        if (::nativeAudioRecorder.isInitialized && nativeAudioRecorder.isRecording()) {
+            nativeAudioRecorder.cancel()
+        }
         bridgeHost.updateAllowedOrigins(origins)
         val supportsDocStart = runCatching {
             WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)

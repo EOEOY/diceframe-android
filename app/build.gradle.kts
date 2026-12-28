@@ -143,6 +143,7 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("androidx.webkit:webkit:1.12.1")
     implementation("com.google.android.material:material:1.12.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // Zero-GMS offline QR scanning (CameraX + ZXing core)
     val cameraxVersion = "1.4.1"
