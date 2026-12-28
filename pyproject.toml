@@ -1,0 +1,15 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+src = ["app/src/main/python", "scripts", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = [
+    "E501",  # Long lines in embedded JS polyfills / SQL / log messages are allowed
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["app/src/main/python", "scripts"]
+addopts = "-ra"

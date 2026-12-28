@@ -4,9 +4,11 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("com.chaquo.python")
+    id("io.gitlab.arturbosch.detekt")
 }
 
 val localWheelsDir = rootProject.file("wheels")
+val skipChaquopyPip = project.findProperty("DF_SKIP_CHAQUOPY_PIP")?.toString()?.equals("true", ignoreCase = true) == true
 
 val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
     ?: project.findProperty("DF_KEYSTORE_PATH")?.toString()
@@ -106,8 +108,26 @@ android {
 
     lint {
         checkReleaseBuilds = false
-        abortOnError = false
+        abortOnError = true
+        warningsAsErrors = false
+        disable += setOf(
+            "SetJavaScriptEnabled",
+            "GradleDependency",
+            "AndroidGradlePluginVersion",
+            "NewerVersionAvailable",
+        )
     }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+}
+
+detekt {
+    buildUponDefaultConfig = true
+    allRules = false
+    config.setFrom(rootProject.file("config/detekt/detekt.yml"))
+    parallel = true
 }
 
 chaquopy {
@@ -120,19 +140,21 @@ chaquopy {
 
         // Core Python packages (src/, scripts/, tools/) are unpacked side-by-side with
         // templates/prompts/static-v3 under filesDir/app_root/ so relative __file__ paths match desktop.
-        pip {
-            if (localWheelsDir.isDirectory) {
-                options("--find-links", localWheelsDir.absolutePath)
+        if (!skipChaquopyPip) {
+            pip {
+                if (localWheelsDir.isDirectory) {
+                    options("--find-links", localWheelsDir.absolutePath)
+                }
+                install("aiohttp>=3.9,<4")
+                // Chaquopy's prebuilt Android wheel index provides cryptography 42.0.8.
+                install("cryptography>=42,<46")
+                install("edge-tts>=7.4.2,<8")
+                install("Pillow>=10,<14")
+                install("peewee>=4.5,<5")
+                install("pypdf>=6.19,<7")
+                install("pydantic-ai-slim==1.107.7")
+                install("python-i18n[YAML]>=0.3.9,<0.4")
             }
-            install("aiohttp>=3.9,<4")
-            // Chaquopy's prebuilt Android wheel index provides cryptography 42.0.8.
-            install("cryptography>=42,<46")
-            install("edge-tts>=7.4.2,<8")
-            install("Pillow>=10,<14")
-            install("peewee>=4.5,<5")
-            install("pypdf>=6.19,<7")
-            install("pydantic-ai-slim==1.107.7")
-            install("python-i18n[YAML]>=0.3.9,<0.4")
         }
     }
 }
@@ -143,4 +165,7 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("androidx.webkit:webkit:1.12.1")
     implementation("com.google.android.material:material:1.12.0")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

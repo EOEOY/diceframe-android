@@ -1,0 +1,26 @@
+package com.diceframe.app
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class HostStringsTest {
+
+    @Test
+    fun normalizeMapsAllFiveRegisteredLocalesAndDefaultsToEnglish() {
+        assertEquals(HostStrings.Lang.ZH, HostStrings.normalize("zh-CN"))
+        assertEquals(HostStrings.Lang.ZH, HostStrings.normalize("zh_Hans_CN"))
+        assertEquals(HostStrings.Lang.JA, HostStrings.normalize("ja-JP"))
+        assertEquals(HostStrings.Lang.DE, HostStrings.normalize("de-DE"))
+        assertEquals(HostStrings.Lang.RU, HostStrings.normalize("ru-RU"))
+        assertEquals(HostStrings.Lang.EN, HostStrings.normalize("en-US"))
+        assertEquals(HostStrings.Lang.EN, HostStrings.normalize("fr-FR"))
+        assertEquals(HostStrings.Lang.EN, HostStrings.normalize(null))
+    }
+
+    @Test
+    fun translateFormatsPlaceholdersAndFallsBackOnUnknownKey() {
+        assertEquals("Extracting assets (400 files)…", HostStrings.translate(HostStrings.Lang.EN, "extracting_count", 400))
+        assertEquals("正在解压资源文件（已处理 400 项）…", HostStrings.translate(HostStrings.Lang.ZH, "extracting_count", 400))
+        assertEquals("missing_test_key", HostStrings.translate(HostStrings.Lang.EN, "missing_test_key"))
+    }
+}

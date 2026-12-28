@@ -45,7 +45,7 @@ object HostStrings {
 
     private fun fromSystemLocale(): Lang = normalize(Locale.getDefault().language)
 
-    private fun normalize(raw: String?): Lang {
+    internal fun normalize(raw: String?): Lang {
         val lower = raw.orEmpty().trim().lowercase(Locale.ROOT)
         return when {
             lower.startsWith("zh") -> Lang.ZH
@@ -56,9 +56,11 @@ object HostStrings {
         }
     }
 
-    fun t(key: String, vararg args: Any): String {
+    fun t(key: String, vararg args: Any): String = translate(current, key, *args)
+
+    internal fun translate(lang: Lang, key: String, vararg args: Any): String {
         val entry = TABLE[key] ?: return key
-        val template = entry[current] ?: entry[Lang.EN] ?: key
+        val template = entry[lang] ?: entry[Lang.EN] ?: key
         return if (args.isEmpty()) template else runCatching {
             String.format(Locale.ROOT, template, *args)
         }.getOrDefault(template)

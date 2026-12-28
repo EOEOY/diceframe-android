@@ -26,14 +26,9 @@ on:
   schedule:
     # Auto-poll upstream diceframe/diceframe releases every 2 hours as a zero-secret fallback
     - cron: "17 */2 * * *"
-  push:
-    branches: ["main"]
-    paths-ignore:
-      - "README*.md"
-      - "docs/**"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: android-apk-build-${{ github.event_name }}
@@ -42,6 +37,7 @@ concurrency:
 jobs:
   check-upstream:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       should_build: ${{ steps.decide.outputs.should_build }}
       diceframe_repo: ${{ steps.decide.outputs.diceframe_repo }}
@@ -49,6 +45,9 @@ jobs:
       publish_release: ${{ steps.decide.outputs.publish_release }}
       is_prerelease: ${{ steps.decide.outputs.is_prerelease }}
     steps:
+      - name: Checkout diceframe-android
+        uses: actions/checkout@v4
+
       - name: Determine whether to build and release
         id: decide
         env:
@@ -60,107 +59,21 @@ jobs:
           INPUT_PRERELEASE: ${{ github.event.inputs.prerelease || github.event.client_payload.is_prerelease || 'false' }}
           CURRENT_REPO: ${{ github.repository }}
         run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import subprocess
-          import urllib.request
-
-          event = os.environ["EVENT_NAME"]
-          repo = os.environ["INPUT_REPO"]
-          ref = os.environ["INPUT_REF"]
-          publish = str(os.environ["INPUT_PUBLISH"]).lower() == "true"
-          prerelease = str(os.environ["INPUT_PRERELEASE"]).lower() == "true" or ("-" in ref and ref.startswith("v"))
-          current_repo = os.environ["CURRENT_REPO"]
-
-          def write_out(should: bool, target_repo: str, target_ref: str, pub: bool, pre: bool) -> None:
-              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-                  fh.write(f"should_build={'true' if should else 'false'}\n")
-                  fh.write(f"diceframe_repo={target_repo}\n")
-                  fh.write(f"diceframe_ref={target_ref}\n")
-                  fh.write(f"publish_release={'true' if pub else 'false'}\n")
-                  fh.write(f"is_prerelease={'true' if pre else 'false'}\n")
-
-          if event == "repository_dispatch":
-              write_out(True, repo, ref, True, prerelease)
-              raise SystemExit(0)
-
-          if event != "schedule":
-              write_out(True, repo, ref, publish, prerelease)
-              raise SystemExit(0)
-
-          # Scheduled sync: track both latest stable release and latest pre-release of diceframe/diceframe
-          def gh_json(endpoint: str):
-              res = subprocess.run(["gh", "api", endpoint], capture_output=True, text=True)
-              if res.returncode != 0:
-                  return None
-              return json.loads(res.stdout)
-
-          def read_manifest_core_version(release_obj: dict) -> str:
-              for asset in release_obj.get("assets") or []:
-                  if asset.get("name") == "android-manifest.json":
-                      dl_url = asset.get("browser_download_url")
-                      if dl_url:
-                          try:
-                              with urllib.request.urlopen(dl_url, timeout=15) as resp:
-                                  data = json.loads(resp.read().decode("utf-8"))
-                                  return str(data.get("core_version") or "").strip()
-                          except Exception as exc:
-                              print(f"Warning: failed to read manifest: {exc}")
-              return ""
-
-          upstream_list = gh_json(f"repos/{repo}/releases?per_page=15") or []
-          android_list = gh_json(f"repos/{current_repo}/releases?per_page=20") or []
-
-          built_stable_versions: set[str] = set()
-          built_all_versions: set[str] = set()
-          for rel in android_list:
-              if not isinstance(rel, dict) or rel.get("draft"):
-                  continue
-              cv = read_manifest_core_version(rel)
-              if cv:
-                  built_all_versions.add(cv)
-                  if not rel.get("prerelease"):
-                      built_stable_versions.add(cv)
-
-          latest_stable = None
-          latest_preview = None
-          for rel in upstream_list:
-              if not isinstance(rel, dict) or rel.get("draft"):
-                  continue
-              tag = str(rel.get("tag_name") or "").strip()
-              if not tag.startswith("v") or tag.startswith("ui-v"):
-                  continue
-              if rel.get("prerelease"):
-                  if latest_preview is None:
-                      latest_preview = (tag, tag.lstrip("v"))
-              else:
-                  if latest_stable is None:
-                      latest_stable = (tag, tag.lstrip("v"))
-
-          print(f"Upstream stable={latest_stable}, preview={latest_preview}; built_stable={sorted(built_stable_versions)}")
-
-          # 1. Prioritize syncing a new stable release first
-          if latest_stable and latest_stable[1] not in built_stable_versions:
-              print(f"New upstream stable {latest_stable[0]} detected -> building stable Android release.")
-              write_out(True, repo, latest_stable[0], True, False)
-              raise SystemExit(0)
-
-          # 2. Otherwise sync a new pre-release as Android Pre-release (never overrides Latest)
-          if latest_preview and latest_preview[1] not in built_all_versions:
-              print(f"New upstream preview {latest_preview[0]} detected -> building Android Pre-release.")
-              write_out(True, repo, latest_preview[0], True, True)
-              raise SystemExit(0)
-
-          print("Android stable and preview releases are both up to date.")
-          write_out(False, repo, ref, False, False)
-          PY
+          python3 scripts/release_meta.py decide-sync \
+            --event-name "$EVENT_NAME" \
+            --input-repo "$INPUT_REPO" \
+            --input-ref "$INPUT_REF" \
+            --input-publish "$INPUT_PUBLISH" \
+            --input-prerelease "$INPUT_PRERELEASE" \
+            --current-repo "$CURRENT_REPO"
 
   build-apk:
     needs: [check-upstream]
     if: needs.check-upstream.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout diceframe-android
@@ -173,42 +86,24 @@ jobs:
           ref: ${{ needs.check-upstream.outputs.diceframe_ref }}
           path: core-src
 
-      - name: Resolve DiceFrame core version & monotonic Android versionCode
-        id: core_meta
-        run: |
-          python3 - <<'PY'
-          import os
-          import re
-          import subprocess
-          from pathlib import Path
-
-          ver_file = Path("core-src/src/version.py")
-          core_ver = "0.0.0"
-          if ver_file.is_file():
-              m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', ver_file.read_text(encoding="utf-8"))
-              if m:
-                  core_ver = m.group(1)
-
-          nums = [int(x) for x in re.findall(r"\d+", core_ver.split("-")[0])[:3]]
-          while len(nums) < 3:
-              nums.append(0)
-          major, minor, patch = nums
-          run_num = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
-          # Repo-migration-safe monotonic versionCode: 5.0.8 run 10 -> 5000810
-          version_code = major * 1_000_000 + minor * 10_000 + patch * 100 + min(run_num, 99)
-
-          sha = subprocess.check_output(["git", "-C", "core-src", "rev-parse", "--short", "HEAD"], text=True).strip()
-          print(f"DiceFrame core version: {core_ver} ({sha}) -> versionCode={version_code}")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"version={core_ver}\n")
-              fh.write(f"sha={sha}\n")
-              fh.write(f"version_code={version_code}\n")
-          PY
-
       - name: Set up Python 3.13 (must match Chaquopy version)
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+
+      - name: Run pre-build Android i18n & repo hygiene audits
+        run: |
+          python3 scripts/check_i18n.py
+          python3 scripts/check_repo_hygiene.py
+
+      - name: Resolve DiceFrame core version & monotonic Android versionCode
+        id: core_meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/release_meta.py core-meta \
+            --core-dir core-src \
+            --current-repo "${{ github.repository }}"
 
       - name: Set up Node.js for frontend-v3 build
         uses: actions/setup-node@v4
@@ -236,21 +131,8 @@ jobs:
       - name: Resolve pydantic-core version required by pydantic-ai-slim
         id: pydantic_ver
         run: |
-          python3 - <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          lock = Path("core-src/requirements-portable.lock")
-          ver = ""
-          if lock.is_file():
-              m = re.search(r"^pydantic-core==([^\s]+)", lock.read_text(encoding="utf-8"), re.M)
-              if m:
-                  ver = m.group(1)
-          print(f"Resolved pydantic-core from lock: {ver or '(latest matching)'}")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"version={ver}\n")
-          PY
+          python3 scripts/release_meta.py pydantic-version \
+            --lock-file core-src/requirements-portable.lock
 
       - name: Cache Android pydantic-core wheel
         id: wheel_cache
@@ -320,18 +202,19 @@ jobs:
           BUILD_PY=$(which python3)
           CORE_VER="${{ steps.core_meta.outputs.version }}"
           CORE_SHA="${{ steps.core_meta.outputs.sha }}"
+          BUILD_REV="${{ steps.core_meta.outputs.build_rev }}"
           VER_CODE="${{ steps.core_meta.outputs.version_code }}"
-          VER_NAME="${CORE_VER}-android.${{ github.run_number }}"
-          TAG="v${CORE_VER}-android.${{ github.run_number }}"
+          VER_NAME="${CORE_VER}-android.${BUILD_REV}"
+          TAG="v${CORE_VER}-android.${BUILD_REV}"
 
           if [ "${{ steps.signing.outputs.enabled }}" = "true" ]; then
             TASK="assembleRelease"
             RAW_APK="app/build/outputs/apk/release/app-release.apk"
-            OUT_NAME="diceframe-android-${CORE_VER}-b${{ github.run_number }}-${CORE_SHA}.apk"
+            OUT_NAME="diceframe-android-${CORE_VER}-b${BUILD_REV}-${CORE_SHA}.apk"
           else
             TASK="assembleDebug"
             RAW_APK="app/build/outputs/apk/debug/app-debug.apk"
-            OUT_NAME="diceframe-android-${CORE_VER}-b${{ github.run_number }}-${CORE_SHA}-debug.apk"
+            OUT_NAME="diceframe-android-${CORE_VER}-b${BUILD_REV}-${CORE_SHA}-debug.apk"
           fi
 
           gradle "$TASK" \
@@ -349,49 +232,18 @@ jobs:
           if [[ "$CORE_VER" == *-* ]]; then
             IS_PRE="true"
           fi
-          CHANNEL="stable"
-          if [ "$IS_PRE" = "true" ]; then
-            CHANNEL="preview"
-          fi
 
-          python3 - "$OUT_NAME" "$VER_CODE" "$VER_NAME" "$CORE_VER" "$CORE_SHA" "$TAG" "$UPDATE_REPO" "$CHANNEL" "$IS_PRE" <<'PY'
-          import hashlib
-          import json
-          import sys
-          from pathlib import Path
-
-          apk_name, ver_code, ver_name, core_ver, core_sha, tag, repo, channel, is_pre = sys.argv[1:]
-          apk_path = Path("dist-out") / apk_name
-          h = hashlib.sha256()
-          with apk_path.open("rb") as fh:
-              while chunk := fh.read(65536):
-                  h.update(chunk)
-          sha256_hex = h.hexdigest()
-
-          manifest = {
-              "application_id": "com.diceframe.app",
-              "channel": channel,
-              "prerelease": is_pre == "true",
-              "version_code": int(ver_code),
-              "version_name": ver_name,
-              "core_version": core_ver,
-              "core_sha": core_sha,
-              "tag": tag,
-              "apk_name": apk_name,
-              "apk_url": f"https://github.com/{repo}/releases/download/{tag}/{apk_name}",
-              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
-              "sha256": sha256_hex,
-              "size_bytes": apk_path.stat().st_size,
-              "min_android_sdk": 26,
-              "abi": "arm64-v8a",
-              "notes": f"Synced from diceframe/diceframe @ {core_sha} (core v{core_ver})",
-          }
-          (Path("dist-out") / "android-manifest.json").write_text(
-              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-              encoding="utf-8",
-          )
-          print(json.dumps(manifest, ensure_ascii=False, indent=2))
-          PY
+          python3 scripts/release_meta.py manifest \
+            --apk-path "dist-out/$OUT_NAME" \
+            --apk-name "$OUT_NAME" \
+            --version-code "$VER_CODE" \
+            --version-name "$VER_NAME" \
+            --core-version "$CORE_VER" \
+            --core-sha "$CORE_SHA" \
+            --tag "$TAG" \
+            --repo "$UPDATE_REPO" \
+            --is-prerelease "$IS_PRE" \
+            --out "dist-out/android-manifest.json"
 
           echo "apk_path=dist-out/$OUT_NAME" >> "$GITHUB_OUTPUT"
           echo "manifest_path=dist-out/android-manifest.json" >> "$GITHUB_OUTPUT"

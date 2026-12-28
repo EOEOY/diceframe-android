@@ -13,6 +13,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
 
 data class AndroidReleaseInfo(
     val versionCode: Int,
@@ -32,26 +33,31 @@ object AppUpdater {
         "https://gh-proxy.com/",
     )
 
+    internal fun buildMirrorCandidates(rawUrl: String): List<String> =
+        MIRROR_PREFIXES.map { prefix -> if (prefix.isEmpty()) rawUrl else "$prefix$rawUrl" }
+
+    internal fun parseReleaseManifest(jsonText: String, repo: String = BuildConfig.UPDATE_REPO): AndroidReleaseInfo {
+        val obj = JSONObject(jsonText)
+        return AndroidReleaseInfo(
+            versionCode = obj.getInt("version_code"),
+            versionName = obj.getString("version_name"),
+            coreVersion = obj.optString("core_version", ""),
+            apkUrl = obj.getString("apk_url"),
+            sha256 = obj.optString("sha256", "").trim().lowercase(Locale.ROOT),
+            sizeBytes = obj.optLong("size_bytes", 0L),
+            notes = obj.optString("notes", ""),
+            releasePageUrl = obj.optString("release_url", "https://github.com/$repo/releases"),
+        )
+    }
+
     fun checkLatestRelease(repo: String = BuildConfig.UPDATE_REPO): Result<AndroidReleaseInfo> {
         val rawManifestUrl = "https://github.com/$repo/releases/latest/download/android-manifest.json"
         var lastError: Throwable? = null
 
-        for (prefix in MIRROR_PREFIXES) {
-            val candidateUrl = if (prefix.isEmpty()) rawManifestUrl else "$prefix$rawManifestUrl"
+        for (candidateUrl in buildMirrorCandidates(rawManifestUrl)) {
             try {
                 val jsonText = httpGetText(candidateUrl, connectTimeoutMs = 10_000, readTimeoutMs = 15_000)
-                val obj = JSONObject(jsonText)
-                val info = AndroidReleaseInfo(
-                    versionCode = obj.getInt("version_code"),
-                    versionName = obj.getString("version_name"),
-                    coreVersion = obj.optString("core_version", ""),
-                    apkUrl = obj.getString("apk_url"),
-                    sha256 = obj.optString("sha256", "").trim().lowercase(),
-                    sizeBytes = obj.optLong("size_bytes", 0L),
-                    notes = obj.optString("notes", ""),
-                    releasePageUrl = obj.optString("release_url", "https://github.com/$repo/releases"),
-                )
-                return Result.success(info)
+                return Result.success(parseReleaseManifest(jsonText, repo))
             } catch (t: Throwable) {
                 lastError = t
             }
@@ -71,8 +77,7 @@ object AppUpdater {
         val tmpFile = File(updatesDir, "diceframe-${release.versionCode}.apk.tmp")
 
         var lastError: Throwable? = null
-        for (prefix in MIRROR_PREFIXES) {
-            val candidateUrl = if (prefix.isEmpty()) release.apkUrl else "$prefix${release.apkUrl}"
+        for (candidateUrl in buildMirrorCandidates(release.apkUrl)) {
             try {
                 if (tmpFile.exists()) tmpFile.delete()
                 val conn = openRedirectedConnection(candidateUrl, connectTimeoutMs = 15_000, readTimeoutMs = 30_000)
@@ -95,7 +100,7 @@ object AppUpdater {
                 }
                 conn.disconnect()
 
-                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                val actualSha = digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
                 if (release.sha256.isNotBlank() && actualSha != release.sha256) {
                     tmpFile.delete()
                     throw SecurityException(HostStrings.t("upd_err_sha"))

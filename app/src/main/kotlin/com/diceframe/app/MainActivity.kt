@@ -46,6 +46,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
@@ -728,7 +729,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showReleaseAvailableDialog(rel: AndroidReleaseInfo, allowSkip: Boolean) {
-        val sizeMb = if (rel.sizeBytes > 0) String.format("%.1f MB", rel.sizeBytes / 1048576.0) else HostStrings.t("upd_size_unknown")
+        val sizeMb = if (rel.sizeBytes > 0) {
+            String.format(Locale.ROOT, "%.1f MB", rel.sizeBytes / 1048576.0)
+        } else {
+            HostStrings.t("upd_size_unknown")
+        }
         val msg = buildString {
             append(HostStrings.t("upd_found_body_base", BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, rel.versionName, rel.versionCode))
             if (rel.coreVersion.isNotBlank()) append(HostStrings.t("upd_core_line", rel.coreVersion))

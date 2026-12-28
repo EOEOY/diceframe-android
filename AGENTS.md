@@ -1,0 +1,38 @@
+# DiceFrame Android — AI 与协作者工程入口
+
+修改 `diceframe-android` 代码前，按任务范围阅读：
+
+1. 架构事实来源与跨端稳定契约：
+   - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+2. 工程修改规则、安全红线与发版规范：
+   - [docs/ENGINEERING_RULES.md](docs/ENGINEERING_RULES.md)
+3. 主仓库架构与核心规则（涉及核心引擎/前端联动改动时必读）：
+   - `diceframe/diceframe` 的 `AGENTS.md` 与 `docs/ENGINEERING_RULES.md`
+
+## 关键原则
+
+- **双仓边界清晰**：核心游戏引擎、规则系统、AI 调度、WebUI 界面与通用 API 属于主仓库 `diceframe/diceframe`；本仓库只负责 Android 宿主壳、Chaquopy 嵌入式运行时适配、原生能力桥接（导出/分享/更新/沉浸状态栏/前台服务）与 APK 构建发布。**禁止**在安卓仓分叉或复制维护核心业务与前端代码。
+- **临时兼容层必须可退场**：为兼容上游未合并能力引入的 fallback shim（例如 `android_handoff_*`），必须保持显式探测开关、只作过渡并在上游主仓合入原生能力后及时移除。
+- **反硬编码与五语国际化红线**：
+  - 宿主所有面向用户的文案必须五语齐全（`zh-CN` / `en` / `ja` / `de` / `ru`），分别维护在 `HostStrings.kt`（运行时随 WebView 语言热同步）与 `app/src/main/res/values{,-zh,-ja,-de,-ru}/strings.xml`（系统通知等 Android 原生资源）。
+  - **禁止**在 `HostStrings.kt` 之外的任意 Kotlin UI 代码中写死中文或面向用户的双语三元文案；新增/修改词条必须通过 `python scripts/check_i18n.py`。
+- **JS Bridge 与安全不变量**：
+  - `window.__DF_ANDROID__`（`@JavascriptInterface`）属于跨仓稳定契约，新增、删除或改签名必须同步更新 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 `scripts/check_repo_hygiene.py` 中的契约清单，并核对主仓 `frontend-v3` 调用方。
+  - 严禁绕过 `127.0.0.1` 回环鉴权、`/__android_bootstrap` 一次性票据消费校验、`AssetExtractor` 的 zip-slip 路径防护、`NativeFileExporter` 的文件名清洗与 64 MB 体积上限，或扩大 `FileProvider` 暴露范围。
+- **原地覆盖升级与用户数据保护**：
+  - 任何改动不得破坏既有用户的 `filesDir/diceframe_data` 存档与配置、固定回环端口 `18765..18775`（保护 WebView `localStorage`）、单调递增 `versionCode` 规则及稳定签名契约。
+  - **禁止**向 Git 提交构建产物或敏感凭据（`*.apk`、`*.aab`、`*.p12`、`*.jks`、`*.keystore`、`app/src/main/assets/diceframe_assets.zip`、`app/src/main/python/src/`、`wheels/`、`dist-apk/`）。
+- **渐进治理大文件**：`MainActivity.kt`、`DfSheetDialog.kt`、`android_server.py`、`android_handoff_service.py` 属于存量膨胀文件，不是继续堆积新职责的先例。新增独立功能应拆分为独立 Kotlin 类或 Python 模块。
+- **CI 纪律**：
+  - 本仓库采用双轨 CI：日常 PR / `push main` 由轻量快速门禁 `.github/workflows/ci.yml` 把关；重型 APK 构建与发布由 `.github/workflows/build-android.yml` 独立承载。
+  - **禁止**在提交信息中加 `[skip ci]` 绕过日常 CI。
+
+## 本地一键自检
+
+```bash
+# Python 静态检查 + 独立单测 + 五语 i18n 校验 + 仓库卫生与契约审计
+python scripts/check_all.py
+
+# （本机安装 JDK 17 + Gradle 8.11 + Android SDK 时）快速验证 Kotlin 编译、单测、Android Lint 与 detekt
+gradle compileDebugKotlin testDebugUnitTest lintDebug detekt -PDF_SKIP_CHAQUOPY_PIP=true
+```
