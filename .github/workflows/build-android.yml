@@ -157,6 +157,19 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Verify signing keystore with keytool (fail fast)
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          keytool -list -storetype PKCS12 \
+            -keystore "$ANDROID_KEYSTORE_PATH" \
+            -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+            -alias "$ANDROID_KEY_ALIAS" >/dev/null
+          echo "Keystore verified successfully with JDK 17 keytool!"
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
