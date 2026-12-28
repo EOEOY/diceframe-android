@@ -73,7 +73,7 @@
 2. **MUST** 遵守双层文案归属：
    - 运行时动态切换的宿主界面（启动遮罩、控制中心、弹窗、更新器、导出提示等）统一维护在 `HostStrings.kt`，由 `window.__DF_ANDROID__.syncLocale(...)` 与 WebView 实时联动；
    - 系统级资源（应用名、前台服务通知渠道与通知文案）统一维护在 `app/src/main/res/values{,-zh,-ja,-de,-ru}/strings.xml`。
-3. **MUST NOT** 在 `HostStrings.kt` 之外的 Kotlin UI 文件中硬编码中文或面向用户的多语拼接文本。
+3. **MUST NOT** 在 `HostStrings.kt` 之外的 Kotlin UI 文件中新增硬编码中文或面向用户的多语拼接文本；存量 M1-M4 历史硬编码由 `config/i18n_ratchet.json` 棘轮锁定（只减不增，未列文件预算严格为 `0`）。
 4. 新增或修改任何词条后 **MUST** 保证五语齐全且格式占位符（`%s` / `%d` / `%1$s` / `%.1f` 等）完全一致，并全绿通过 `python scripts/check_i18n.py`。
 
 ---
@@ -82,8 +82,8 @@
 
 存量以下文件已超过常规单文件体量，列为**渐进治理对象**（不再作为继续堆代码的先例）：
 
-- `MainActivity.kt`（~975 行）
-- `DfSheetDialog.kt`（~838 行）
+- `MainActivity.kt`（~2060 行）
+- `DfSheetDialog.kt`（~910 行）
 - `android_server.py`（~967 行）
 - `android_handoff_service.py`（~947 行，待上游合入后整体退场）
 

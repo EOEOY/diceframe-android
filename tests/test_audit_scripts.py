@@ -83,26 +83,45 @@ def test_check_hardcoded_cjk_handles_char_literals_and_raw_strings(tmp_path: Pat
     assert "BadRaw.kt:1" in errors[0]
 
 
-def test_check_js_bridge_docs_is_bidirectional_and_ignores_comments(tmp_path: Path) -> None:
-    kt_dir = tmp_path / "kt"
-    kt_dir.mkdir()
-    (kt_dir / "Bridge.kt").write_text(
-        "// @JavascriptInterface\n// fun commentedOut() {}\n"
-        "@JavascriptInterface\nfun realMethod() {}\n",
+def test_check_manifest_security_allows_bind_nfc_hce_service(tmp_path: Path) -> None:
+    ok_manifest = tmp_path / "AndroidManifest.xml"
+    ok_manifest.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n'
+        '  <application android:allowBackup="false">\n'
+        '    <service android:name=".DiceFrameService" android:exported="false" />\n'
+        '    <service android:name=".DiceFrameHceService" android:exported="true" '
+        'android:permission="android.permission.BIND_NFC_SERVICE" />\n'
+        '    <provider android:name=".FP" android:exported="false" />\n'
+        '  </application>\n'
+        '</manifest>\n',
+        encoding="utf-8",
+    )
+    assert check_repo_hygiene.check_manifest_security(ok_manifest) == []
+
+
+def test_check_capability_docs_is_bidirectional_and_ignores_comments(tmp_path: Path) -> None:
+    cap_dir = tmp_path / "kt" / "com" / "diceframe" / "app" / "capabilities"
+    cap_dir.mkdir(parents=True)
+    (cap_dir / "CapabilityCatalog.kt").write_text(
+        "// FakeCapability::class.java.name\n"
+        "val REGISTERED_MODULES = listOf(\n"
+        "    RealCapability::class.java.name,\n"
+        ")\n",
         encoding="utf-8",
     )
     arch = tmp_path / "ARCHITECTURE.md"
     arch.write_text(
-        "### 4.1 Bridge\n"
-        "| `realMethod()` | - | ok |\n"
-        "| `ghostMethod()` | - | stale |\n"
+        "### 4.1 Capabilities\n"
+        "| `RealCapability` | ok |\n"
+        "| `GhostCapability` | stale |\n"
         "### 4.2 Next\n",
         encoding="utf-8",
     )
-    errors, methods = check_repo_hygiene.check_js_bridge_docs(kt_dir, arch)
-    assert methods == {"realMethod"}
+    errors, modules = check_repo_hygiene.check_capability_docs(tmp_path / "kt", arch)
+    assert modules == {"RealCapability"}
     assert len(errors) == 1
-    assert "ghostMethod" in errors[0]
+    assert "GhostCapability" in errors[0]
 
 
 def test_check_gradle_invariants_ignores_comments(tmp_path: Path) -> None:
@@ -116,3 +135,18 @@ def test_check_gradle_invariants_ignores_comments(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert check_repo_hygiene.check_gradle_invariants(gradle_file) == []
+
+
+def test_cjk_ratchet_blocks_growth_and_reports_debt_reduction() -> None:
+    findings = [
+        "app/src/main/kotlin/A.kt:10: hardcoded",
+        "app/src/main/kotlin/A.kt:12: hardcoded",
+        "app/src/main/kotlin/NewFile.kt:5: hardcoded",
+    ]
+    violations, improvements, total = check_i18n.apply_cjk_ratchet(
+        findings,
+        {"app/src/main/kotlin/A.kt": 3},
+    )
+    assert total == 3
+    assert any("NewFile.kt" in v and "budget 0" in v for v in violations)
+    assert any("A.kt: 3 -> 2" in tip for tip in improvements)

@@ -6,4 +6,6 @@
     <string name="notif_title">DiceFrame ローカルエンジン稼働中</string>
     <string name="notif_text_starting">ローカル DiceFrame エンジンを起動しています…</string>
     <string name="notif_text_ready">ローカルサーバー準備完了: %1$s</string>
+    <string name="nfc_hce_service_desc">DiceFrame NFC タップ共有</string>
+    <string name="nfc_hce_aid_group_desc">DiceFrame キャラクターカード・招待転送</string>
 </resources>

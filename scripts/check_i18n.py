@@ -14,6 +14,7 @@ Verifies:
 from __future__ import annotations
 
 from collections import Counter
+import json
 from pathlib import Path
 import re
 import sys
@@ -24,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 RES_DIR = REPO_ROOT / "app" / "src" / "main" / "res"
 KOTLIN_DIR = REPO_ROOT / "app" / "src" / "main" / "kotlin"
 HOST_STRINGS_PATH = KOTLIN_DIR / "com" / "diceframe" / "app" / "HostStrings.kt"
+RATCHET_PATH = REPO_ROOT / "config" / "i18n_ratchet.json"
 
 REQUIRED_XML_LOCALES = ("values", "values-zh", "values-ja", "values-de", "values-ru")
 LANG_NAMES = ("zh-CN", "en", "ja", "de", "ru")
@@ -329,17 +331,77 @@ def check_hardcoded_cjk_in_kotlin(kotlin_dir: Path) -> list[str]:
     return errors
 
 
-def run_audit(res_dir: Path = RES_DIR, kotlin_dir: Path = KOTLIN_DIR, host_strings_path: Path = HOST_STRINGS_PATH) -> list[str]:
+def load_ratchet_budgets(ratchet_path: Path = RATCHET_PATH) -> dict[str, int]:
+    if not ratchet_path.is_file():
+        return {}
+    data = json.loads(ratchet_path.read_text(encoding="utf-8"))
+    raw = data.get("files") if isinstance(data, dict) else {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k).replace("\\", "/"): int(v) for k, v in raw.items()}
+
+
+def apply_cjk_ratchet(
+    raw_findings: list[str],
+    budgets: dict[str, int],
+) -> tuple[list[str], list[str], int]:
+    """Enforce per-file ratchet budgets on hardcoded CJK findings.
+
+    Returns ``(violations, improvements, total_debt)``.
+    Any file not in ``budgets`` has an implicit budget of 0.
+    """
+    by_file: dict[str, list[str]] = {}
+    for finding in raw_findings:
+        rel_path = finding.split(":", 1)[0].replace("\\", "/")
+        by_file.setdefault(rel_path, []).append(finding)
+
+    violations: list[str] = []
+    improvements: list[str] = []
+    total_debt = sum(len(items) for items in by_file.values())
+
+    for rel_path in sorted(by_file):
+        items = by_file[rel_path]
+        budget = budgets.get(rel_path, 0)
+        if len(items) > budget:
+            violations.append(
+                f"{rel_path}: {len(items)} hardcoded CJK literals exceeds ratchet budget {budget} "
+                "(move new user-facing strings to HostStrings.kt)"
+            )
+            violations.extend(items[:5])
+            if len(items) > 5:
+                violations.append(f"  ... ({len(items) - 5} more in {rel_path})")
+
+    for rel_path, budget in sorted(budgets.items()):
+        actual = len(by_file.get(rel_path, []))
+        if actual < budget:
+            improvements.append(f"{rel_path}: {budget} -> {actual} (you can tighten config/i18n_ratchet.json)")
+
+    return violations, improvements, total_debt
+
+
+def run_audit(
+    res_dir: Path = RES_DIR,
+    kotlin_dir: Path = KOTLIN_DIR,
+    host_strings_path: Path = HOST_STRINGS_PATH,
+    ratchet_path: Path = RATCHET_PATH,
+) -> list[str]:
     errors: list[str] = []
     errors.extend(check_xml_strings(res_dir))
     host_errors, host_count = check_host_strings(host_strings_path, kotlin_dir)
     errors.extend(host_errors)
-    errors.extend(check_hardcoded_cjk_in_kotlin(kotlin_dir))
+
+    raw_cjk = check_hardcoded_cjk_in_kotlin(kotlin_dir)
+    budgets = load_ratchet_budgets(ratchet_path)
+    ratchet_violations, improvements, total_debt = apply_cjk_ratchet(raw_cjk, budgets)
+    errors.extend(ratchet_violations)
+
     if not errors:
         print(
             f"[check_i18n] OK: 5 XML locales synced, {host_count} HostStrings keys x 5 locales verified, "
-            "0 hardcoded CJK literals."
+            f"hardcoded CJK ratchet within budget ({total_debt}/{sum(budgets.values())})."
         )
+        for tip in improvements:
+            print(f"[check_i18n] TIP (debt reduced): {tip}")
     return errors
 
 

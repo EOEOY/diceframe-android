@@ -6,7 +6,9 @@
    - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 2. 工程修改规则、安全红线与发版规范：
    - [docs/ENGINEERING_RULES.md](docs/ENGINEERING_RULES.md)
-3. 主仓库架构与核心规则（涉及核心引擎/前端联动改动时必读）：
+3. 移动端原生体验与可插拔能力设计：
+   - [docs/MOBILE_NATIVE_EXPERIENCE_DESIGN.md](docs/MOBILE_NATIVE_EXPERIENCE_DESIGN.md)
+4. 主仓库架构与核心规则（涉及核心引擎/前端联动改动时必读）：
    - `diceframe/diceframe` 的 `AGENTS.md` 与 `docs/ENGINEERING_RULES.md`
 
 ## 关键原则
@@ -16,9 +18,9 @@
 - **反硬编码与五语国际化红线**：
   - 宿主所有面向用户的文案必须五语齐全（`zh-CN` / `en` / `ja` / `de` / `ru`），分别维护在 `HostStrings.kt`（运行时随 WebView 语言热同步）与 `app/src/main/res/values{,-zh,-ja,-de,-ru}/strings.xml`（系统通知等 Android 原生资源）。
   - **禁止**在 `HostStrings.kt` 之外的任意 Kotlin UI 代码中写死中文或面向用户的双语三元文案；新增/修改词条必须通过 `python scripts/check_i18n.py`。
-- **JS Bridge 与安全不变量**：
-  - `window.__DF_ANDROID__`（`@JavascriptInterface`）属于跨仓稳定契约，新增、删除或改签名必须同步更新 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 `scripts/check_repo_hygiene.py` 中的契约清单，并核对主仓 `frontend-v3` 调用方。
-  - 严禁绕过 `127.0.0.1` 回环鉴权、`/__android_bootstrap` 一次性票据消费校验、`AssetExtractor` 的 zip-slip 路径防护、`NativeFileExporter` 的文件名清洗与 64 MB 体积上限，或扩大 `FileProvider` 暴露范围。
+- **原生桥接与安全不变量**：
+  - WebView 与宿主通信采用基于 AndroidX `WebViewCompat.addWebMessageListener` + `OriginGuard` 的可插拔能力注册表（`AndroidBridgeHost` + `CapabilityCatalog`）。新增或移除原生能力模块必须同步登记在 `CapabilityCatalog.REGISTERED_MODULES` 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §4.1（由 `CapabilityArchitectureTest` 与 `scripts/check_repo_hygiene.py` 双向门禁把关）。
+  - 严禁绕过 `OriginGuard` 来源白名单、`127.0.0.1` 回环鉴权、`/__android_bootstrap` 一次性票据消费校验、`AssetExtractor` 的 zip-slip 路径防护、`NativeFileExporter` 的文件名清洗与 64 MB 体积上限，或扩大 `FileProvider` 暴露范围。
 - **原地覆盖升级与用户数据保护**：
   - 任何改动不得破坏既有用户的 `filesDir/diceframe_data` 存档与配置、固定回环端口 `18765..18775`（保护 WebView `localStorage`）、单调递增 `versionCode` 规则及稳定签名契约。
   - **禁止**向 Git 提交构建产物或敏感凭据（`*.apk`、`*.aab`、`*.p12`、`*.jks`、`*.keystore`、`app/src/main/assets/diceframe_assets.zip`、`app/src/main/python/src/`、`wheels/`、`dist-apk/`）。
@@ -34,5 +36,8 @@
 python scripts/check_all.py
 
 # （本机安装 JDK 17 + Gradle 8.11 + Android SDK 时）快速验证 Kotlin 编译、单测、Android Lint 与 detekt
-gradle compileDebugKotlin testDebugUnitTest lintDebug detekt -PDF_SKIP_CHAQUOPY_PIP=true
+gradle :app:compileDebugKotlin :app:testDebugUnitTest :app:lintDebug :app:detekt \
+  -PDF_SKIP_CHAQUOPY_PIP=true \
+  -x findDebugPythonCommand -x generateDebugPythonProxies -x generateDebugPythonRequirements \
+  -x mergeDebugPythonSources -x extractDebugPythonBuildPackages --no-daemon
 ```

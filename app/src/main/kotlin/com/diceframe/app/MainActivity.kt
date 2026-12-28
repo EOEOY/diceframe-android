@@ -2,12 +2,14 @@ package com.diceframe.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -20,7 +22,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -44,13 +45,21 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.ScriptHandler
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import com.diceframe.app.capabilities.CapabilityCatalog
+import com.diceframe.app.capabilities.CapabilityDependencies
+import com.diceframe.app.capabilities.CoreHostActions
+import com.diceframe.app.capabilities.NfcCapability
+import com.diceframe.app.capabilities.ShakeDiceCapability
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), CoreHostActions {
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
@@ -61,9 +70,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var errorScroll: ScrollView
     private lateinit var errorText: TextView
     private lateinit var retryButton: Button
+    private lateinit var scanButton: Button
     private lateinit var remoteButton: Button
     private lateinit var floatingControlButton: FrameLayout
     private lateinit var floatingUpdateDot: View
+
+    private lateinit var hostPrefs: HostPrefs
+    private lateinit var hapticsManager: HapticsManager
+    private lateinit var webViewHealth: WebViewHealthInfo
+    private lateinit var nativeAudioRecorder: NativeAudioRecorder
+    private lateinit var localCardVault: LocalCardVaultBridge
+    private lateinit var shakeDiceDetector: ShakeDiceDetector
+    private lateinit var nfcController: NfcController
+    private lateinit var bridgeHost: AndroidBridgeHost
+    private var shakeTestProgress: DfSheetDialog.ProgressHandle? = null
+    private var nfcSessionProgress: DfSheetDialog.ProgressHandle? = null
+    private var legacyCompatScriptHandler: ScriptHandler? = null
+
     private val uiHandler = Handler(Looper.getMainLooper())
     private val dimFloatingButtonRunnable = Runnable {
         if (::floatingControlButton.isInitialized) {
@@ -76,12 +99,19 @@ class MainActivity : AppCompatActivity() {
 
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermission: PermissionRequest? = null
+    private var pendingNativeAudioPermCallback: ((Boolean) -> Unit)? = null
     private var pendingInstallApk: File? = null
+    private var pendingJsQrResponder: BridgeResponder? = null
+    private var pendingForceTokenOrigin: String? = null
+    private val injectedTokenOrigins = mutableSetOf<String>()
+
     private var loadedOrigin: String = ""
+    private var activeLocalOrigin: String = ""
+    private var pendingPeerRouteHash: String? = null
     @Volatile
     private var availableRelease: AndroidReleaseInfo? = null
 
-    private val prefs by lazy { getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+    private val legacyPrefs by lazy { getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
     private val ioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "diceframe-ui-io").apply { isDaemon = true }
     }
@@ -102,6 +132,36 @@ class MainActivity : AppCompatActivity() {
         callback.onReceiveValue(uris)
     }
 
+    private val qrScanLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val jsResponder = pendingJsQrResponder
+        pendingJsQrResponder = null
+
+        val raw = if (result.resultCode == Activity.RESULT_OK) {
+            result.data?.getStringExtra(QrScanActivity.EXTRA_RESULT_RAW).orEmpty().trim()
+        } else {
+            ""
+        }
+        val fromAlbum = result.data?.getBooleanExtra(QrScanActivity.EXTRA_RESULT_FROM_ALBUM, false) ?: false
+
+        if (jsResponder != null) {
+            val parsed = if (raw.isNotEmpty()) QrLinkParser.parse(raw) else null
+            val payload = JSONObject().apply {
+                put("cancelled", raw.isEmpty())
+                put("raw", raw)
+                put("from_album", fromAlbum)
+                put("parsed_type", parsedTypeName(parsed))
+            }
+            jsResponder.ok(payload)
+            return@registerForActivityResult
+        }
+
+        if (raw.isNotEmpty()) {
+            handleScannedOrDeepLinkPayload(raw)
+        }
+    }
+
     private val audioPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -110,6 +170,9 @@ class MainActivity : AppCompatActivity() {
         if (req != null) {
             if (granted) req.grant(req.resources) else req.deny()
         }
+        val nativeCb = pendingNativeAudioPermCallback
+        pendingNativeAudioPermCallback = null
+        nativeCb?.invoke(granted)
     }
 
     private val notifPermLauncher = registerForActivityResult(
@@ -117,7 +180,7 @@ class MainActivity : AppCompatActivity() {
     ) { /* optional */ }
 
     private val stateListener: (ServerSnapshot) -> Unit = { snap ->
-        if (!isRemoteMode()) {
+        if (!hostPrefs.isRemoteMode) {
             renderLocalSnapshot(snap)
         }
     }
@@ -126,25 +189,187 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         HostStrings.init(this)
+        hostPrefs = HostPrefs(this)
+        hapticsManager = HapticsManager(this, hostPrefs)
+        webViewHealth = WebViewHealthChecker.inspect(this)
+        localCardVault = LocalCardVaultBridge(
+            dataDir = DiceFrameService.dataDirFor(this),
+            localServerUrlProvider = {
+                val snap = ServerStateBus.current
+                if (snap.phase == ServerPhase.READY && snap.url.isNotBlank()) snap.url else null
+            },
+        )
+        nativeAudioRecorder = NativeAudioRecorder(
+            context = this,
+            ioExecutor = ioExecutor,
+            onLevelUpdate = { level, elapsedMs ->
+                if (::bridgeHost.isInitialized) {
+                    bridgeHost.dispatchEvent(
+                        "audio_level",
+                        JSONObject().apply {
+                            put("level", level)
+                            put("elapsed_ms", elapsedMs)
+                        },
+                    )
+                }
+            },
+            onAutoStopped = { result ->
+                if (::bridgeHost.isInitialized) {
+                    result.onSuccess { audio ->
+                        bridgeHost.dispatchEvent("audio_auto_stopped", audio.toJson())
+                    }.onFailure { err ->
+                        bridgeHost.dispatchEvent(
+                            "audio_auto_stopped",
+                            JSONObject().put("error", err.message ?: "录音自动停止失败"),
+                        )
+                    }
+                }
+            },
+        )
+        shakeDiceDetector = ShakeDiceDetector(this) { signal ->
+            runOnUiThread {
+                val cap = if (::bridgeHost.isInitialized) {
+                    bridgeHost.registry.modules().filterIsInstance<ShakeDiceCapability>().firstOrNull()
+                } else {
+                    null
+                }
+                cap?.handleSensorSignal(signal)
+                if (shakeTestProgress != null) {
+                    when (signal) {
+                        is ShakeSignal.Progress -> {
+                            shakeTestProgress?.updateMessage(
+                                String.format(Locale.ROOT, "感受到骰子摇晃…（峰值 %.1f m/s²）", signal.peakAccel)
+                            )
+                        }
+                        is ShakeSignal.Commit -> {
+                            shakeDiceDetector.setArmed(false)
+                            shakeTestProgress?.dismiss()
+                            shakeTestProgress = null
+                            val rolled = (1..20).random()
+                            if (rolled == 20) hapticsManager.playEvent("critical", force = true)
+                            else if (rolled == 1) hapticsManager.playEvent("fumble", force = true)
+                            DfSheetDialog.showConfirm(
+                                activity = this,
+                                title = "摇骰出目：d20 = $rolled",
+                                message = String.format(
+                                    Locale.ROOT,
+                                    "峰值加速度：%.1f m/s²\n持续时长：%d ms\n\n摇一摇传感器与 HD 震动联动正常！",
+                                    signal.peakAccel,
+                                    signal.durationMs,
+                                ),
+                                positiveText = "再摇一次",
+                                onPositive = { launchShakeTestSession() },
+                                negativeText = HostStrings.t("close"),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        nfcController = NfcController(
+            activity = this,
+            ioExecutor = ioExecutor,
+            haptics = hapticsManager,
+            onPayloadReceived = { envelope, source ->
+                nfcSessionProgress?.dismiss()
+                nfcSessionProgress = null
+                val cap = if (::bridgeHost.isInitialized) {
+                    bridgeHost.registry.modules().filterIsInstance<NfcCapability>().firstOrNull()
+                } else {
+                    null
+                }
+                cap?.emitPayloadReceived(envelope, source)
+                handleNativeNfcEnvelope(envelope, source)
+            },
+            onWriteCompleted = { res ->
+                nfcSessionProgress?.dismiss()
+                nfcSessionProgress = null
+                val cap = if (::bridgeHost.isInitialized) {
+                    bridgeHost.registry.modules().filterIsInstance<NfcCapability>().firstOrNull()
+                } else {
+                    null
+                }
+                cap?.emitWriteCompleted(res)
+                res.onSuccess { bytes ->
+                    Toast.makeText(this, "NFC 实体卡写入成功（$bytes 字节）", Toast.LENGTH_LONG).show()
+                }.onFailure { err ->
+                    DfSheetDialog.showConfirm(
+                        activity = this,
+                        title = "NFC 写入失败",
+                        message = err.message ?: HostStrings.t("unknown_error"),
+                        positiveText = HostStrings.t("ok"),
+                        danger = true,
+                    )
+                }
+            },
+            onHceSent = { label ->
+                nfcSessionProgress?.dismiss()
+                nfcSessionProgress = null
+                val cap = if (::bridgeHost.isInitialized) {
+                    bridgeHost.registry.modules().filterIsInstance<NfcCapability>().firstOrNull()
+                } else {
+                    null
+                }
+                cap?.emitHceSent(label)
+                Toast.makeText(
+                    this,
+                    if (label.isNotBlank()) "碰一碰发送完成：$label" else "NFC 碰一碰发送完成",
+                    Toast.LENGTH_LONG,
+                ).show()
+            },
+            onSessionError = { errMsg ->
+                val cap = if (::bridgeHost.isInitialized) {
+                    bridgeHost.registry.modules().filterIsInstance<NfcCapability>().firstOrNull()
+                } else {
+                    null
+                }
+                cap?.emitError(errMsg)
+                Toast.makeText(this, errMsg, Toast.LENGTH_LONG).show()
+            },
+            onSessionEnded = { previousMode, reason ->
+                nfcSessionProgress?.dismiss()
+                nfcSessionProgress = null
+                val cap = if (::bridgeHost.isInitialized) {
+                    bridgeHost.registry.modules().filterIsInstance<NfcCapability>().firstOrNull()
+                } else {
+                    null
+                }
+                cap?.emitSessionEnded(previousMode, reason)
+            },
+        )
+
         configureImmersiveSystemBars()
         buildLayout()
         applySystemBarInsets()
         configureWebView()
         setupBackNavigation()
         requestOptionalNotificationPermission()
+        maybeWarnOutdatedWebView()
 
-        if (isRemoteMode()) {
-            openRemoteServer(getRemoteUrl())
+        if (hostPrefs.isRemoteMode) {
+            openRemoteServer(hostPrefs.remoteUrl)
         } else {
             ServerStateBus.subscribe(stateListener)
             DiceFrameService.start(this)
         }
 
         scheduleSilentUpdateCheck()
+        if (intent != null && !bridgeHost.onNewIntent(intent)) {
+            handleIncomingIntent(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (!bridgeHost.onNewIntent(intent)) {
+            handleIncomingIntent(intent)
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        bridgeHost.onResume()
         val pendingApk = pendingInstallApk
         if (pendingApk != null && pendingApk.isFile && AppUpdater.canRequestInstallPackages(this)) {
             pendingInstallApk = null
@@ -152,13 +377,71 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPause() {
+        shakeTestProgress?.dismiss()
+        shakeTestProgress = null
+        nfcSessionProgress?.dismiss()
+        nfcSessionProgress = null
+        bridgeHost.onPause()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        val pendingAudioCb = pendingNativeAudioPermCallback
+        pendingNativeAudioPermCallback = null
+        pendingAudioCb?.invoke(false)
+        runCatching { legacyCompatScriptHandler?.remove() }
+        legacyCompatScriptHandler = null
+        bridgeHost.onDestroy()
         uiHandler.removeCallbacks(dimFloatingButtonRunnable)
         ServerStateBus.unsubscribe(stateListener)
         ioExecutor.shutdownNow()
         webView.destroy()
         super.onDestroy()
     }
+
+    // --- CoreHostActions ---
+
+    override fun onCheckApkUpdate() = checkForApkUpdate(silent = false)
+
+    override fun onOpenHostMenu() = showControlCenter()
+
+    override fun onRestartApp() {
+        if (hostPrefs.isRemoteMode) {
+            webView.reload()
+        } else {
+            loadedOrigin = ""
+            ServerStateBus.subscribe(stateListener)
+            DiceFrameService.restart(this)
+        }
+    }
+
+    override fun onResetUiBundle() = confirmResetUiBundle()
+
+    override fun onOpenHandoffSync() = openUnifiedHandoffPage()
+
+    override fun onSaveBase64File(filename: String, mimeType: String, base64Data: String) {
+        NativeFileExporter.saveBase64Async(
+            activity = this,
+            executor = ioExecutor,
+            rawFilename = filename,
+            rawMimeType = mimeType,
+            base64Data = base64Data,
+        )
+    }
+
+    override fun onSyncSystemBars(bgHex: String, isLight: Boolean) = applyDynamicSystemBarTheme(bgHex, isLight)
+
+    override fun onSyncLocale(locale: String) {
+        HostStrings.setLocale(applicationContext, locale)
+        runOnUiThread {
+            if (::floatingControlButton.isInitialized) {
+                floatingControlButton.contentDescription = HostStrings.t("cc_cdesc")
+            }
+        }
+    }
+
+    // --- System Bars & Layout ---
 
     @Suppress("DEPRECATION")
     private fun configureImmersiveSystemBars() {
@@ -266,6 +549,12 @@ class MainActivity : AppCompatActivity() {
         }
         buttonRow.addView(retryButton)
 
+        scanButton = Button(this).apply {
+            text = "扫一扫"
+            setOnClickListener { launchQrScanner() }
+        }
+        buttonRow.addView(scanButton)
+
         remoteButton = Button(this).apply {
             text = HostStrings.t("control_or_remote")
             setOnClickListener { showControlCenter() }
@@ -308,7 +597,10 @@ class MainActivity : AppCompatActivity() {
             }
             addView(floatingUpdateDot)
 
-            installDraggableClick(this) { showControlCenter() }
+            installDraggableClick(this) {
+                hapticsManager.playEvent("select")
+                showControlCenter()
+            }
             alpha = FLOATING_IDLE_ALPHA
         }
         rootContainer.addView(floatingControlButton)
@@ -411,11 +703,52 @@ class MainActivity : AppCompatActivity() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
-        webView.addJavascriptInterface(AndroidHostBridge(), "__DF_ANDROID__")
+        bridgeHost = AndroidBridgeHost(
+            activity = this,
+            webView = webView,
+            prefs = hostPrefs,
+            currentModeProvider = { if (hostPrefs.isRemoteMode) "remote" else "local" },
+        )
+        CapabilityCatalog.registerAll(
+            registry = bridgeHost.registry,
+            deps = CapabilityDependencies(
+                activity = this,
+                ioExecutor = ioExecutor,
+                prefs = hostPrefs,
+                haptics = hapticsManager,
+                webViewHealth = webViewHealth,
+                hostActions = this,
+                openWebViewStore = {
+                    WebViewHealthChecker.openWebViewStorePage(this, webViewHealth.packageName)
+                },
+                launchQrScan = { title, hint, responder ->
+                    if (pendingJsQrResponder != null) {
+                        responder.error("QR scanner already active")
+                    } else {
+                        pendingJsQrResponder = responder
+                        launchQrScanner(title, hint)
+                    }
+                },
+                audioRecorder = nativeAudioRecorder,
+                ensureRecordAudioPermission = { onResult ->
+                    ensureNativeRecordAudioPermission(onResult)
+                },
+                localCardVault = localCardVault,
+                onNativeIncomingFile = { payload ->
+                    handleNativeIncomingFile(payload)
+                },
+                shakeDiceDetector = shakeDiceDetector,
+                nfcController = nfcController,
+            ),
+        )
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val uri = request?.url ?: return false
+                if (uri.scheme.equals("diceframe", ignoreCase = true)) {
+                    handleScannedOrDeepLinkPayload(uri.toString())
+                    return true
+                }
                 val targetHost = uri.host.orEmpty()
                 val currentHost = runCatching { Uri.parse(loadedOrigin).host.orEmpty() }.getOrDefault("")
                 val isSameHost = targetHost == currentHost || targetHost == "127.0.0.1" || targetHost == "localhost"
@@ -424,6 +757,23 @@ class MainActivity : AppCompatActivity() {
                 }
                 runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
                 return true
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (::shakeDiceDetector.isInitialized && shakeTestProgress == null) {
+                    shakeDiceDetector.setArmed(false)
+                }
+                if (::nfcController.isInitialized && nfcSessionProgress == null) {
+                    nfcController.stopSession(reason = "page_navigation")
+                }
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (hostPrefs.isRemoteMode && !url.isNullOrBlank()) {
+                    maybeInjectPairedTokenForRemoteOrigin(url)
+                }
             }
         }
 
@@ -519,6 +869,8 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    // --- Local & Remote Mode Lifecycle ---
+
     private fun renderLocalSnapshot(snap: ServerSnapshot) {
         when (snap.phase) {
             ServerPhase.STOPPED, ServerPhase.EXTRACTING, ServerPhase.STARTING -> {
@@ -532,6 +884,19 @@ class MainActivity : AppCompatActivity() {
             ServerPhase.READY -> {
                 overlayView.visibility = View.GONE
                 webView.visibility = View.VISIBLE
+                activeLocalOrigin = OriginGuard.normalizeOrigin(snap.url).orEmpty()
+                updateBridgeAllowedOrigins(
+                    OriginGuard.buildAllowedOrigins(localOrigin = activeLocalOrigin, remoteUrl = null)
+                )
+
+                val peerHash = pendingPeerRouteHash
+                if (peerHash != null && activeLocalOrigin.isNotEmpty()) {
+                    pendingPeerRouteHash = null
+                    loadedOrigin = snap.url
+                    webView.loadUrl("${snap.url.trimEnd('/')}/$peerHash")
+                    return
+                }
+
                 if (loadedOrigin != snap.url) {
                     loadedOrigin = snap.url
                     val target = snap.bootstrapUrl.ifBlank { snap.url }
@@ -550,10 +915,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun openRemoteServer(url: String) {
+    private fun openRemoteServer(url: String, forceInjectToken: Boolean = false) {
         val clean = url.trim().trimEnd('/')
-        if (!clean.startsWith("http://") && !clean.startsWith("https://")) {
-            prefs.edit().putBoolean(KEY_REMOTE_MODE, false).apply()
+        val origin = OriginGuard.normalizeOrigin(clean)
+        if (origin == null) {
+            hostPrefs.isRemoteMode = false
             ServerStateBus.subscribe(stateListener)
             DiceFrameService.start(this)
             return
@@ -562,15 +928,207 @@ class MainActivity : AppCompatActivity() {
         DiceFrameService.stop(this)
         overlayView.visibility = View.GONE
         webView.visibility = View.VISIBLE
-        loadedOrigin = clean
+        loadedOrigin = origin
+        if (forceInjectToken) {
+            pendingForceTokenOrigin = origin
+            injectedTokenOrigins.remove(origin)
+        }
+        updateBridgeAllowedOrigins(
+            OriginGuard.buildAllowedOrigins(localOrigin = null, remoteUrl = origin)
+        )
         webView.loadUrl(clean)
     }
 
-    // ---- Control Center Sheet ----
+    private fun maybeInjectPairedTokenForRemoteOrigin(currentUrl: String) {
+        val origin = OriginGuard.normalizeOrigin(currentUrl) ?: return
+        val expectedRemoteOrigin = OriginGuard.normalizeOrigin(loadedOrigin) ?: return
+        if (origin != expectedRemoteOrigin) return
+        val token = hostPrefs.getPairedTokenForUrl(origin) ?: return
+
+        val force = pendingForceTokenOrigin == origin
+        if (!force && injectedTokenOrigins.contains(origin)) return
+        pendingForceTokenOrigin = null
+        injectedTokenOrigins.add(origin)
+
+        val tokenLit = JSONObject.quote(token)
+        val js = if (force) {
+            "(function(){try{var k='trpg_access_token';if(localStorage.getItem(k)!==$tokenLit){localStorage.setItem(k,$tokenLit);location.reload();}}catch(e){}})();"
+        } else {
+            "(function(){try{var k='trpg_access_token';if(!localStorage.getItem(k)){localStorage.setItem(k,$tokenLit);location.reload();}}catch(e){}})();"
+        }
+        webView.evaluateJavascript(js, null)
+    }
+
+    // --- QR Scanning, Deep Links & Device Pairing ---
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme.equals("diceframe", ignoreCase = true)) {
+            handleScannedOrDeepLinkPayload(data.toString())
+        }
+    }
+
+    private fun launchQrScanner(title: String? = null, hint: String? = null) {
+        val intent = Intent(this, QrScanActivity::class.java).apply {
+            if (!title.isNullOrBlank()) putExtra(QrScanActivity.EXTRA_TITLE, title)
+            if (!hint.isNullOrBlank()) putExtra(QrScanActivity.EXTRA_HINT, hint)
+        }
+        qrScanLauncher.launch(intent)
+    }
+
+    private fun handleScannedOrDeepLinkPayload(raw: String) {
+        when (val parsed = QrLinkParser.parse(raw)) {
+            is ParsedQrTarget.PairDevice -> confirmAndClaimPairing(parsed)
+            is ParsedQrTarget.JoinRemoteGame -> confirmOpenRemoteJoin(parsed)
+            is ParsedQrTarget.PeerRoom -> openPeerRoomOnLocalEngine(parsed)
+            is ParsedQrTarget.RemoteServer -> confirmSwitchRemoteServer(parsed)
+            is ParsedQrTarget.Unknown -> showUnknownQrDialog(raw)
+        }
+    }
+
+    private fun confirmAndClaimPairing(target: ParsedQrTarget.PairDevice) {
+        val progress = DfSheetDialog.showProgress(
+            activity = this,
+            title = "正在配对设备",
+            message = "正在连接 ${target.baseUrl} 验证一次性配对码…",
+        )
+        val installId = hostPrefs.getOrCreateInstallId()
+        ioExecutor.execute {
+            val result = PairingClient.claim(
+                baseUrl = target.baseUrl,
+                code = target.code,
+                installId = installId,
+            )
+            runOnUiThread {
+                progress.dismiss()
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                result.onFailure { err ->
+                    hapticsManager.playEvent("check-fail")
+                    DfSheetDialog.showConfirm(
+                        activity = this,
+                        title = "扫码配对失败",
+                        message = "目标服务器：${target.baseUrl}\n\n原因：${err.message ?: HostStrings.t("unknown_error")}",
+                        positiveText = "重新扫码",
+                        onPositive = { launchQrScanner() },
+                        negativeText = HostStrings.t("close"),
+                        danger = true,
+                    )
+                }.onSuccess { outcome ->
+                    hapticsManager.playEvent("check-pass")
+                    hostPrefs.savePairedNode(
+                        baseUrl = outcome.baseUrl,
+                        deviceToken = outcome.deviceToken,
+                        label = outcome.origin,
+                    )
+                    val note = buildString {
+                        append("已成功获取设备令牌并绑定到：\n${outcome.baseUrl}\n")
+                        if (outcome.replacedDeviceId.isNotBlank()) {
+                            append("\n已自动替换该设备的旧配对记录。")
+                        }
+                        if (outcome.installIdFallbackUsed) {
+                            append("\n（检测到旧版服务端，已兼容完成配对。）")
+                        }
+                        append("\n\n你可以立即切换连入该服务器游玩，或仅保存为配对节点留在本机引擎。")
+                    }
+                    DfSheetDialog.showConfirm(
+                        activity = this,
+                        title = "配对成功",
+                        message = note,
+                        positiveText = "立即连接游玩",
+                        onPositive = {
+                            hostPrefs.isRemoteMode = true
+                            hostPrefs.remoteUrl = outcome.baseUrl
+                            openRemoteServer(outcome.baseUrl, forceInjectToken = true)
+                        },
+                        negativeText = "仅保存节点",
+                        onNegative = {
+                            Toast.makeText(this, "已保存配对节点：${outcome.origin}", Toast.LENGTH_SHORT).show()
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    private fun confirmOpenRemoteJoin(target: ParsedQrTarget.JoinRemoteGame) {
+        val desc = buildString {
+            append("识别到联机邀请链接：\n${target.baseUrl}")
+            if (target.gameKey.isNotBlank()) append("\n房间：${target.gameKey}")
+            if (target.hasSeatToken) append("\n包含专属席位接管凭证")
+            append("\n\n是否切换到该远程服务器并进入入座页面？")
+        }
+        DfSheetDialog.showConfirm(
+            activity = this,
+            title = "加入远程对局",
+            message = desc,
+            positiveText = "立即进入",
+            onPositive = {
+                hostPrefs.isRemoteMode = true
+                hostPrefs.remoteUrl = target.baseUrl
+                openRemoteServer(target.fullUrl)
+            },
+            negativeText = HostStrings.t("cancel"),
+        )
+    }
+
+    private fun openPeerRoomOnLocalEngine(target: ParsedQrTarget.PeerRoom) {
+        Toast.makeText(this, "检测到 P2P 房间码，正在通过本机全量引擎打开…", Toast.LENGTH_SHORT).show()
+        pendingPeerRouteHash = target.routeHash
+        if (hostPrefs.isRemoteMode) {
+            hostPrefs.isRemoteMode = false
+            loadedOrigin = ""
+            ServerStateBus.subscribe(stateListener)
+            DiceFrameService.start(this)
+        } else if (activeLocalOrigin.isNotEmpty()) {
+            pendingPeerRouteHash = null
+            webView.loadUrl("$activeLocalOrigin/${target.routeHash}")
+        }
+    }
+
+    private fun confirmSwitchRemoteServer(target: ParsedQrTarget.RemoteServer) {
+        DfSheetDialog.showConfirm(
+            activity = this,
+            title = "连接到服务器",
+            message = "识别到地址：\n${target.fullUrl}\n\n是否以远程模式打开？",
+            positiveText = HostStrings.t("remote_connect"),
+            onPositive = {
+                hostPrefs.isRemoteMode = true
+                hostPrefs.remoteUrl = target.baseUrl
+                openRemoteServer(target.fullUrl)
+            },
+            negativeText = HostStrings.t("cancel"),
+        )
+    }
+
+    private fun showUnknownQrDialog(raw: String) {
+        DfSheetDialog.showTextViewer(
+            activity = this,
+            title = "未识别为 DiceFrame 链接",
+            content = raw,
+            monospace = false,
+            actionText = "复制内容",
+            onAction = {
+                val cm = getSystemService(ClipboardManager::class.java)
+                cm.setPrimaryClip(ClipData.newPlainText("diceframe-qr", raw))
+                Toast.makeText(this, HostStrings.t("copied"), Toast.LENGTH_SHORT).show()
+            },
+        )
+    }
+
+    private fun parsedTypeName(parsed: ParsedQrTarget?): String = when (parsed) {
+        is ParsedQrTarget.PairDevice -> "pair_device"
+        is ParsedQrTarget.JoinRemoteGame -> "join_remote_game"
+        is ParsedQrTarget.PeerRoom -> "peer_room"
+        is ParsedQrTarget.RemoteServer -> "remote_server"
+        is ParsedQrTarget.Unknown -> "unknown"
+        null -> "none"
+    }
+
+    // --- Control Center Sheet ---
 
     private fun showControlCenter() {
-        val subtitle = if (isRemoteMode()) {
-            HostStrings.t("cc_sub_remote", getRemoteUrl())
+        val subtitle = if (hostPrefs.isRemoteMode) {
+            HostStrings.t("cc_sub_remote", hostPrefs.remoteUrl)
         } else {
             val snap = ServerStateBus.current
             HostStrings.t("cc_sub_local", BuildConfig.VERSION_NAME, snap.url.ifBlank { HostStrings.t("cc_starting") })
@@ -584,6 +1142,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         val primaryCards = listOf(
+            DfSheetDialog.ActionItem(
+                title = "扫一扫 · 配对 / 加入对局",
+                subtitle = "识别电脑配对码、联机邀请码、P2P 房间码或相册截图",
+                badge = "QR",
+                accent = true,
+            ) { launchQrScanner() },
             DfSheetDialog.ActionItem(
                 title = HostStrings.t("cc_handoff_title"),
                 subtitle = HostStrings.t("cc_handoff_sub"),
@@ -604,11 +1168,11 @@ class MainActivity : AppCompatActivity() {
 
         val quickTiles = listOf(
             DfSheetDialog.TileItem(
-                title = if (isRemoteMode()) HostStrings.t("cc_tile_back_local") else HostStrings.t("cc_tile_remote"),
-                subtitle = if (isRemoteMode()) HostStrings.t("cc_tile_back_local_sub") else HostStrings.t("cc_tile_remote_sub"),
+                title = if (hostPrefs.isRemoteMode) HostStrings.t("cc_tile_back_local") else HostStrings.t("cc_tile_remote"),
+                subtitle = if (hostPrefs.isRemoteMode) HostStrings.t("cc_tile_back_local_sub") else HostStrings.t("cc_tile_remote_sub"),
             ) {
-                if (isRemoteMode()) {
-                    prefs.edit().putBoolean(KEY_REMOTE_MODE, false).apply()
+                if (hostPrefs.isRemoteMode) {
+                    hostPrefs.isRemoteMode = false
                     loadedOrigin = ""
                     ServerStateBus.subscribe(stateListener)
                     DiceFrameService.start(this)
@@ -617,6 +1181,34 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             DfSheetDialog.TileItem(
+                title = "HD 触觉反馈",
+                subtitle = if (hapticsManager.isEnabled) "${hapticsManager.tier.wireValue} · 已开" else "已关闭 · 点此试震",
+            ) { showHapticsTestSheet() },
+            DfSheetDialog.TileItem(
+                title = "摇一摇掷骰",
+                subtitle = if (!shakeDiceDetector.isHardwareAvailable) "无传感器" else if (hostPrefs.shakeDiceEnabled) "已开 · 试摇 d20" else "已关闭",
+            ) { showShakeDiceSheet() },
+            DfSheetDialog.TileItem(
+                title = "NFC 碰一碰",
+                subtitle = when {
+                    !nfcController.isSupported -> "设备不支持 NFC"
+                    !nfcController.isEnabled -> "NFC 未开启"
+                    else -> "读卡 / 写卡 / 碰一碰传卡"
+                },
+            ) { showNfcToolsSheet() },
+            DfSheetDialog.TileItem(
+                title = "本机角色卡库",
+                subtitle = "查看 / 微信分享本机角色卡",
+            ) { showLocalCardVaultSheet() },
+            DfSheetDialog.TileItem(
+                title = "已配对服务器",
+                subtitle = "共 ${hostPrefs.listPairedNodes().size} 台 · 一键连接",
+            ) { showPairedNodesSheet() },
+            DfSheetDialog.TileItem(
+                title = "WebView 体检",
+                subtitle = if (webViewHealth.chromeMajor > 0) "Chrome ${webViewHealth.chromeMajor} · ${webViewHealth.status.wireValue}" else "查看宿主诊断",
+            ) { showWebViewHealthDialog() },
+            DfSheetDialog.TileItem(
                 title = HostStrings.t("cc_tile_reload"),
                 subtitle = HostStrings.t("cc_tile_reload_sub"),
             ) { webView.reload() },
@@ -624,7 +1216,7 @@ class MainActivity : AppCompatActivity() {
                 title = HostStrings.t("cc_tile_restart"),
                 subtitle = HostStrings.t("cc_tile_restart_sub"),
             ) {
-                prefs.edit().putBoolean(KEY_REMOTE_MODE, false).apply()
+                hostPrefs.isRemoteMode = false
                 loadedOrigin = ""
                 ServerStateBus.subscribe(stateListener)
                 DiceFrameService.restart(this)
@@ -651,6 +1243,497 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun showShakeDiceSheet() {
+        val items = mutableListOf(
+            DfSheetDialog.ActionItem(
+                title = if (hostPrefs.shakeDiceEnabled) "摇一摇掷骰开关：已开启" else "摇一摇掷骰开关：已关闭",
+                subtitle = "检定卡激活时摇动手机掷骰，退后台自动关闭零耗电",
+                badge = if (hostPrefs.shakeDiceEnabled) "ON" else "OFF",
+                accent = hostPrefs.shakeDiceEnabled,
+            ) {
+                hostPrefs.shakeDiceEnabled = !hostPrefs.shakeDiceEnabled
+                if (!hostPrefs.shakeDiceEnabled) shakeDiceDetector.setArmed(false)
+                showShakeDiceSheet()
+            }
+        )
+        if (shakeDiceDetector.isHardwareAvailable) {
+            items.add(
+                DfSheetDialog.ActionItem(
+                    title = "立刻试摇一枚 d20",
+                    subtitle = "实测线性加速度识别 + 骰盅滚动震动 + 出目反馈",
+                    badge = "试摇",
+                    accent = true,
+                ) { launchShakeTestSession() }
+            )
+        }
+        DfSheetDialog.showActionSheet(
+            activity = this,
+            title = "摇一摇掷骰",
+            subtitle = if (shakeDiceDetector.isHardwareAvailable) "传感器就绪 · 灵敏度 ${shakeDiceDetector.sensitivity.wireValue}" else "当前设备无加速度传感器",
+            items = items,
+        )
+    }
+
+    private fun launchShakeTestSession() {
+        if (!shakeDiceDetector.isHardwareAvailable) {
+            Toast.makeText(this, "当前设备不支持加速度传感器", Toast.LENGTH_SHORT).show()
+            return
+        }
+        shakeDiceDetector.setArmed(true, isForeground = true)
+        shakeTestProgress?.dismiss()
+        shakeTestProgress = DfSheetDialog.showProgress(
+            activity = this,
+            title = "摇一摇试掷 d20",
+            message = "请握稳手机轻摇两下后停手…",
+        )
+    }
+
+    private fun showNfcToolsSheet() {
+        val st = nfcController.status()
+        if (!st.supported) {
+            DfSheetDialog.showConfirm(
+                activity = this,
+                title = "NFC 不可用",
+                message = "当前设备硬件不支持 NFC。你仍可使用「扫一扫」或「本机角色卡库 → 系统分享」跨设备传卡。",
+                positiveText = HostStrings.t("ok"),
+            )
+            return
+        }
+        if (!st.enabled) {
+            DfSheetDialog.showConfirm(
+                activity = this,
+                title = "请先开启系统 NFC",
+                message = "检测到设备支持 NFC，但系统 NFC 开关尚未打开。",
+                positiveText = "前往系统 NFC 设置",
+                onPositive = { nfcController.openNfcSettings() },
+                negativeText = HostStrings.t("cancel"),
+            )
+            return
+        }
+        val items = mutableListOf(
+            DfSheetDialog.ActionItem(
+                title = "读取实体 NFC 卡 / 接收碰一碰",
+                subtitle = "贴近实体 NTAG 角色卡、线索卡，或另一台正在分享的 DiceFrame 手机",
+                badge = "读取",
+                accent = true,
+            ) { startNativeNfcRead() },
+        )
+        if (st.hceSupported) {
+            items.add(
+                DfSheetDialog.ActionItem(
+                    title = "碰一碰分享本机角色卡（手机 ↔ 手机）",
+                    subtitle = "离线 HCE 分包传输完整角色卡，自动防系统钱包抢占",
+                    badge = "HCE",
+                ) { pickLocalCardForNfc(writePhysicalTag = false) }
+            )
+        }
+        items.add(
+            DfSheetDialog.ActionItem(
+                title = "写入实体 NFC 角色卡（NTAG215/216）",
+                subtitle = "将精简角色卡写入实体贴纸或立牌底座，面团一碰入座",
+                badge = "写卡",
+            ) { pickLocalCardForNfc(writePhysicalTag = true) }
+        )
+        DfSheetDialog.showActionSheet(
+            activity = this,
+            title = "NFC 近场玩法",
+            subtitle = if (st.hceSupported) "支持实体 NTAG 读写与手机 HCE 碰一碰" else "支持实体 NTAG 读写",
+            items = items,
+        )
+    }
+
+    private fun startNativeNfcRead() {
+        nfcController.startReadSession()
+            .onFailure { err ->
+                Toast.makeText(this, err.message ?: "无法开启 NFC 读取", Toast.LENGTH_LONG).show()
+            }
+            .onSuccess {
+                nfcSessionProgress?.dismiss()
+                nfcSessionProgress = DfSheetDialog.showProgress(
+                    activity = this,
+                    title = "等待 NFC 贴近…",
+                    message = "请将手机背面 NFC 感应区贴近实体卡片或另一台 DiceFrame 手机。",
+                )
+            }
+    }
+
+    private fun pickLocalCardForNfc(writePhysicalTag: Boolean) {
+        ioExecutor.execute {
+            val result = localCardVault.listCards()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                result.onFailure { err ->
+                    Toast.makeText(this, "读取本机角色卡库失败：${err.message}", Toast.LENGTH_LONG).show()
+                }.onSuccess { listRes ->
+                    val arr = listRes.cards
+                    if (arr.length() == 0) {
+                        Toast.makeText(this, "本机角色卡库为空，请先建卡或导入角色卡", Toast.LENGTH_LONG).show()
+                        return@onSuccess
+                    }
+                    val items = mutableListOf<DfSheetDialog.ActionItem>()
+                    for (i in 0 until arr.length()) {
+                        val card = arr.optJSONObject(i) ?: continue
+                        val name = card.optString("character_name", "").ifBlank { "未命名角色" }
+                        items.add(
+                            DfSheetDialog.ActionItem(
+                                title = name,
+                                subtitle = if (writePhysicalTag) "点击后贴近空白 NTAG215/216 标签写入" else "点击开启 60 秒碰一碰分享",
+                                badge = if (writePhysicalTag) "写卡" else "碰一碰",
+                            ) {
+                                val envelope = NfcEnvelope(type = "card", payload = card.toString())
+                                if (writePhysicalTag) {
+                                    nfcController.startWriteTagSession(envelope)
+                                        .onFailure { err -> Toast.makeText(this, err.message ?: "写卡失败", Toast.LENGTH_LONG).show() }
+                                        .onSuccess {
+                                            nfcSessionProgress?.dismiss()
+                                            nfcSessionProgress = DfSheetDialog.showProgress(
+                                                activity = this,
+                                                title = "等待贴近实体 NFC 卡…",
+                                                message = "准备写入角色「$name」，请将手机贴近 NTAG 标签并保持 1 秒。",
+                                            )
+                                        }
+                                } else {
+                                    nfcController.startHceShareSession(envelope, ttlSec = 60, label = name)
+                                        .onFailure { err -> Toast.makeText(this, err.message ?: "开启碰一碰失败", Toast.LENGTH_LONG).show() }
+                                        .onSuccess {
+                                            nfcSessionProgress?.dismiss()
+                                            nfcSessionProgress = DfSheetDialog.showProgress(
+                                                activity = this,
+                                                title = "碰一碰分享中（60 秒）",
+                                                message = "角色「$name」已就绪！请让对方打开「NFC 碰一碰 → 读取」后两机背靠背贴近。",
+                                            )
+                                        }
+                                }
+                            }
+                        )
+                    }
+                    DfSheetDialog.showActionSheet(
+                        activity = this,
+                        title = if (writePhysicalTag) "选择要写入实体卡的角色" else "选择要碰一碰分享的角色",
+                        subtitle = "共 ${items.size} 张本机角色卡",
+                        items = items,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handleNativeNfcEnvelope(envelope: NfcEnvelope, source: String) {
+        val srcLabel = if (source == "hce_peer") "手机碰一碰" else "实体 NFC 卡"
+        when (envelope.type) {
+            "invite" -> handleScannedOrDeepLinkPayload(envelope.payload)
+            "card" -> {
+                val parsed = runCatching { JSONObject(envelope.payload) }.getOrNull()
+                val name = parsed?.optString("character_name", "")?.trim()
+                    ?.ifEmpty { parsed.optString("name", "").trim() }
+                    .orEmpty()
+                if (parsed == null || name.isEmpty()) {
+                    Toast.makeText(this, "收到来自$srcLabel 的 NFC 数据", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                DfSheetDialog.showConfirm(
+                    activity = this,
+                    title = "收到 NFC 角色卡",
+                    message = "来源：$srcLabel\n角色名：$name\n\n是否保存到手机本机角色卡库？",
+                    positiveText = "存入本机库",
+                    onPositive = {
+                        ioExecutor.execute {
+                            val res = localCardVault.saveCard(parsed)
+                            runOnUiThread {
+                                res.onSuccess {
+                                    hapticsManager.playEvent("check-pass")
+                                    Toast.makeText(this, "已存入本机角色卡库：$name", Toast.LENGTH_SHORT).show()
+                                }.onFailure { err ->
+                                    Toast.makeText(this, "保存失败：${err.message}", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    },
+                    negativeText = HostStrings.t("cancel"),
+                )
+            }
+            else -> {
+                DfSheetDialog.showTextViewer(
+                    activity = this,
+                    title = "NFC 数据（$srcLabel · ${envelope.type}）",
+                    content = envelope.payload,
+                    monospace = false,
+                    actionText = "复制内容",
+                    onAction = {
+                        val cm = getSystemService(ClipboardManager::class.java)
+                        cm.setPrimaryClip(ClipData.newPlainText("diceframe-nfc", envelope.payload))
+                        Toast.makeText(this, HostStrings.t("copied"), Toast.LENGTH_SHORT).show()
+                    },
+                )
+            }
+        }
+    }
+
+    private fun showHapticsTestSheet() {
+        val tierLabel = when (hapticsManager.tier) {
+            HapticsTier.HD_PRIMITIVES -> "Tier 1 · HD 硬件原语（线性马达）"
+            HapticsTier.AMPLITUDE_WAVEFORM -> "Tier 2 · 振幅渐变波形"
+            HapticsTier.BASIC_DURATION -> "Tier 3 · 基础时长节奏"
+            HapticsTier.NONE -> "当前设备无可用振动器"
+        }
+        val items = mutableListOf(
+            DfSheetDialog.ActionItem(
+                title = if (hapticsManager.isEnabled) "触觉反馈总开关：已开启" else "触觉反馈总开关：已关闭",
+                subtitle = "点击切换总开关状态（下方试震随时可体验）",
+                badge = if (hapticsManager.isEnabled) "ON" else "OFF",
+                accent = hapticsManager.isEnabled,
+            ) {
+                val next = !hapticsManager.isEnabled
+                hapticsManager.setEnabled(next)
+                if (next) hapticsManager.playEvent("submit", force = true)
+                Toast.makeText(this, if (next) "已开启触觉反馈" else "已关闭触觉反馈", Toast.LENGTH_SHORT).show()
+                showHapticsTestSheet()
+            }
+        )
+        for (item in HapticsManager.PREVIEW_CATALOG) {
+            items.add(
+                DfSheetDialog.ActionItem(
+                    title = item.label,
+                    subtitle = "点击试震 · ${item.id}",
+                    badge = "试震",
+                ) {
+                    if (!hapticsManager.playEvent(item.id, force = true)) {
+                        Toast.makeText(this, "当前设备无法触发震动", Toast.LENGTH_SHORT).show()
+                    }
+                    showHapticsTestSheet()
+                }
+            )
+        }
+        DfSheetDialog.showActionSheet(
+            activity = this,
+            title = "HD 触觉反馈试震",
+            subtitle = tierLabel,
+            items = items,
+        )
+    }
+
+    private fun ensureNativeRecordAudioPermission(onResult: (Boolean) -> Unit) {
+        runOnUiThread {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                onResult(true)
+                return@runOnUiThread
+            }
+            val previous = pendingNativeAudioPermCallback
+            pendingNativeAudioPermCallback = onResult
+            previous?.invoke(false)
+            runCatching {
+                audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }.onFailure {
+                val cb = pendingNativeAudioPermCallback
+                pendingNativeAudioPermCallback = null
+                cb?.invoke(false)
+            }
+        }
+    }
+
+    private fun handleNativeIncomingFile(payload: IncomingFilePayload) {
+        val rawText = payload.text?.trim().orEmpty()
+        if (rawText.isEmpty()) {
+            Toast.makeText(this, "已接收外部文件：${payload.filename}", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val parsedObj = runCatching { JSONObject(rawText) }.getOrNull()
+        val charName = parsedObj?.optString("character_name", "")?.trim()
+            ?.ifEmpty { parsedObj.optString("name", "").trim() }
+            .orEmpty()
+        if (parsedObj == null || charName.isEmpty()) {
+            Toast.makeText(this, "已接收外部文件：${payload.filename}", Toast.LENGTH_SHORT).show()
+            return
+        }
+        DfSheetDialog.showConfirm(
+            activity = this,
+            title = "导入角色卡到本机库",
+            message = "收到外部角色卡文件「${payload.filename}」\n角色名：$charName\n\n是否立即保存到手机本机角色卡库？",
+            positiveText = "存入本机库",
+            onPositive = {
+                ioExecutor.execute {
+                    val res = localCardVault.saveCard(parsedObj)
+                    runOnUiThread {
+                        res.onSuccess {
+                            hapticsManager.playEvent("reward")
+                            Toast.makeText(this, "已存入本机角色卡库：$charName", Toast.LENGTH_SHORT).show()
+                        }.onFailure { err ->
+                            Toast.makeText(this, "保存失败：${err.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            },
+            negativeText = HostStrings.t("cancel"),
+        )
+    }
+
+    private fun showLocalCardVaultSheet() {
+        ioExecutor.execute {
+            val result = localCardVault.listCards()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                result.onFailure { err ->
+                    Toast.makeText(this, "读取本机角色卡库失败：${err.message}", Toast.LENGTH_LONG).show()
+                }.onSuccess { listResult ->
+                    val arr = listResult.cards
+                    if (arr.length() == 0) {
+                        DfSheetDialog.showConfirm(
+                            activity = this,
+                            title = "本机角色卡库（空）",
+                            message = "手机本机还没有已保存的角色卡。\n\n在本机引擎建卡，或从微信/QQ 分享角色卡 JSON 给 DiceFrame，即可跨端流转使用。",
+                            positiveText = HostStrings.t("ok"),
+                        )
+                        return@onSuccess
+                    }
+                    val items = mutableListOf<DfSheetDialog.ActionItem>()
+                    for (i in 0 until arr.length()) {
+                        val card = arr.optJSONObject(i) ?: continue
+                        val name = card.optString("character_name", "").ifBlank { "未命名角色" }
+                        val role = listOf(card.optString("race", ""), card.optString("class", ""))
+                            .filter { it.isNotBlank() }
+                            .joinToString(" · ")
+                        val ruleId = card.optString("rule_name", "").ifBlank { card.optString("rule_id", "") }
+                        val cardId = LocalCardVaultBridge.cardIdOf(card)
+                        items.add(
+                            DfSheetDialog.ActionItem(
+                                title = name,
+                                subtitle = listOf(ruleId, role).filter { it.isNotBlank() }.joinToString(" · ")
+                                    .ifBlank { "点击分享到微信/QQ 或管理" },
+                                badge = "分享",
+                            ) {
+                                val safeFile = FileShareBridge.sanitizeFilename("$name.json")
+                                FileShareBridge.shareFileBytes(
+                                    activity = this,
+                                    filename = safeFile,
+                                    mimeType = "application/json",
+                                    bytes = card.toString(2).toByteArray(Charsets.UTF_8),
+                                    chooserTitle = "分享角色卡 · $name",
+                                ).onFailure { err ->
+                                    Toast.makeText(this, "分享失败：${err.message}", Toast.LENGTH_LONG).show()
+                                }
+                                if (cardId.isNotEmpty()) {
+                                    hapticsManager.playEvent("submit")
+                                }
+                            }
+                        )
+                    }
+                    DfSheetDialog.showActionSheet(
+                        activity = this,
+                        title = "本机角色卡库（${items.size} 张）",
+                        subtitle = "来源：${listResult.source} · 点击角色卡直接通过系统分享发给微信/QQ",
+                        items = items,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun showPairedNodesSheet() {
+        val nodes = hostPrefs.listPairedNodes()
+        if (nodes.isEmpty()) {
+            DfSheetDialog.showConfirm(
+                activity = this,
+                title = "已配对服务器",
+                message = "暂无已配对的 DiceFrame 服务器。\n\n可在 PC/服务端设置页生成配对二维码后点击「扫一扫」完成免密配对。",
+                positiveText = "去扫一扫",
+                onPositive = { launchQrScanner() },
+                negativeText = HostStrings.t("close"),
+            )
+            return
+        }
+        val items = nodes.map { node ->
+            DfSheetDialog.ActionItem(
+                title = node.baseUrl,
+                subtitle = "点击连接游玩或移除配对凭据",
+                badge = "已配对",
+            ) {
+                DfSheetDialog.showConfirm(
+                    activity = this,
+                    title = node.baseUrl,
+                    message = "选择对此已配对服务器执行的操作：",
+                    positiveText = "连接游玩",
+                    onPositive = {
+                        hostPrefs.isRemoteMode = true
+                        hostPrefs.remoteUrl = node.baseUrl
+                        openRemoteServer(node.baseUrl, forceInjectToken = true)
+                    },
+                    neutralText = "移除配对",
+                    onNeutral = {
+                        hostPrefs.removePairedNode(node.origin)
+                        Toast.makeText(this, "已移除 ${node.origin}", Toast.LENGTH_SHORT).show()
+                    },
+                    negativeText = HostStrings.t("cancel"),
+                )
+            }
+        }
+        DfSheetDialog.showActionSheet(
+            activity = this,
+            title = "已配对服务器",
+            subtitle = "设备令牌按精确 Origin 隔离保存",
+            items = items,
+        )
+    }
+
+    private fun maybeWarnOutdatedWebView() {
+        if (webViewHealth.status != WebViewHealthStatus.OUTDATED) return
+        val marker = "${webViewHealth.packageName}:${webViewHealth.versionName}"
+        if (marker.isNotBlank() && hostPrefs.lastWarnedWebViewVersion == marker) return
+        hostPrefs.lastWarnedWebViewVersion = marker
+
+        DfSheetDialog.showConfirm(
+            activity = this,
+            title = "检测到系统 WebView 内核较旧",
+            message = "当前系统 WebView 版本为 ${webViewHealth.versionName.ifBlank { "未知" }}（Chromium ${webViewHealth.chromeMajor}）。\n\n" +
+                "低于 Chromium 111 时，部分现代界面样式（Tailwind v4 配色/边框）可能显示异常。\n" +
+                "建议前往应用商店更新「Android System WebView / 系统 WebView」以获得最佳体验。",
+            positiveText = "前往商店更新",
+            onPositive = {
+                if (!WebViewHealthChecker.openWebViewStorePage(this, webViewHealth.packageName)) {
+                    Toast.makeText(this, "未能自动打开应用商店，请在商店搜索 WebView 更新", Toast.LENGTH_LONG).show()
+                }
+            },
+            negativeText = "先继续使用",
+        )
+    }
+
+    private fun showWebViewHealthDialog() {
+        val statusText = when (webViewHealth.status) {
+            WebViewHealthStatus.OPTIMAL -> "优秀（原生支持 ES2024 & Tailwind v4）"
+            WebViewHealthStatus.POLYFILL -> "良好（已启用 ES2024 Polyfill 兼容层）"
+            WebViewHealthStatus.OUTDATED -> "偏旧（建议升级至 Chromium 111+）"
+            WebViewHealthStatus.UNKNOWN -> "未知"
+        }
+        val info = bridgeHost.buildHostInfoJson()
+        val msg = buildString {
+            append("App 版本：${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})\n")
+            append("内置核心：v${BuildConfig.CORE_VERSION}\n")
+            append("桥接通道：${info.optString("transport")} (active=${info.optBoolean("bridge_active")})\n")
+            append("设备标识：${hostPrefs.getOrCreateInstallId()}\n\n")
+            append("WebView 包名：${webViewHealth.packageName.ifBlank { "(未知)" }}\n")
+            append("WebView 版本：${webViewHealth.versionName.ifBlank { "(未知)" }}\n")
+            append("Chromium 主版本：${if (webViewHealth.chromeMajor > 0) webViewHealth.chromeMajor else "未知"}\n")
+            append("健康评级：$statusText\n\n")
+            append("震动档位：${hapticsManager.tier.wireValue}\n")
+            append("已启用能力：${info.optJSONArray("capabilities")}")
+        }
+        DfSheetDialog.showTextViewer(
+            activity = this,
+            title = "宿主与 WebView 诊断",
+            content = msg,
+            monospace = true,
+            actionText = "复制信息",
+            onAction = {
+                val cm = getSystemService(ClipboardManager::class.java)
+                cm.setPrimaryClip(ClipData.newPlainText("diceframe-host-info", msg))
+                Toast.makeText(this, HostStrings.t("copied"), Toast.LENGTH_SHORT).show()
+            },
+        )
+    }
+
     private fun openUnifiedHandoffPage() {
         if (webView.visibility != View.VISIBLE || loadedOrigin.isBlank()) {
             Toast.makeText(this, HostStrings.t("local_not_ready"), Toast.LENGTH_SHORT).show()
@@ -662,7 +1745,7 @@ class MainActivity : AppCompatActivity() {
     // ---- Automatic & Manual APK Updates ----
 
     private fun scheduleSilentUpdateCheck() {
-        val lastCheck = prefs.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L)
+        val lastCheck = legacyPrefs.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L)
         val now = System.currentTimeMillis()
         if (now - lastCheck < AUTO_UPDATE_COOLDOWN_MS) {
             return
@@ -702,7 +1785,7 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                 }.onSuccess { rel ->
-                    prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_MS, System.currentTimeMillis()).apply()
+                    legacyPrefs.edit().putLong(KEY_LAST_UPDATE_CHECK_MS, System.currentTimeMillis()).apply()
                     if (rel.versionCode <= BuildConfig.VERSION_CODE) {
                         availableRelease = null
                         floatingUpdateDot.visibility = View.GONE
@@ -717,7 +1800,7 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         availableRelease = rel
                         floatingUpdateDot.visibility = View.VISIBLE
-                        val skippedCode = prefs.getInt(KEY_SKIPPED_VERSION_CODE, 0)
+                        val skippedCode = legacyPrefs.getInt(KEY_SKIPPED_VERSION_CODE, 0)
                         if (silent && skippedCode == rel.versionCode) {
                             return@onSuccess
                         }
@@ -750,7 +1833,7 @@ class MainActivity : AppCompatActivity() {
             neutralText = if (allowSkip) HostStrings.t("upd_skip_version") else null,
             onNeutral = if (allowSkip) {
                 {
-                    prefs.edit().putInt(KEY_SKIPPED_VERSION_CODE, rel.versionCode).apply()
+                    legacyPrefs.edit().putInt(KEY_SKIPPED_VERSION_CODE, rel.versionCode).apply()
                     Toast.makeText(this, HostStrings.t("upd_skipped_toast", rel.versionName), Toast.LENGTH_SHORT).show()
                 }
             } else {
@@ -827,7 +1910,7 @@ class MainActivity : AppCompatActivity() {
                 DiceFrameService.resetUiBundle(this)
                 webView.clearCache(true)
                 loadedOrigin = ""
-                if (isRemoteMode()) {
+                if (hostPrefs.isRemoteMode) {
                     webView.reload()
                 } else {
                     DiceFrameService.restart(this)
@@ -849,21 +1932,19 @@ class MainActivity : AppCompatActivity() {
                     key = "url",
                     label = HostStrings.t("remote_url_label"),
                     hint = HostStrings.t("remote_url_hint"),
-                    initialValue = getRemoteUrl(),
+                    initialValue = hostPrefs.remoteUrl,
                 ),
             ),
             submitText = HostStrings.t("remote_connect"),
         ) { values, _ ->
             val raw = values["url"].orEmpty().trim()
-            if (raw.isBlank()) {
+            val normalized = OriginGuard.normalizeBaseUrl(raw)
+            if (normalized == null) {
                 Toast.makeText(this, HostStrings.t("remote_url_empty"), Toast.LENGTH_SHORT).show()
                 return@showFormSheet
             }
-            val normalized = if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "http://$raw"
-            prefs.edit()
-                .putBoolean(KEY_REMOTE_MODE, true)
-                .putString(KEY_REMOTE_URL, normalized)
-                .apply()
+            hostPrefs.isRemoteMode = true
+            hostPrefs.remoteUrl = normalized
             openRemoteServer(normalized)
         }
     }
@@ -898,78 +1979,80 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun isRemoteMode(): Boolean = prefs.getBoolean(KEY_REMOTE_MODE, false)
-
-    private fun getRemoteUrl(): String = prefs.getString(KEY_REMOTE_URL, "") ?: ""
-
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    private inner class AndroidHostBridge {
-        @JavascriptInterface
-        fun getHostInfo(): String {
-            return JSONObject().apply {
-                put("platform", "android")
-                put("platform_channel", "android-apk")
-                put("application_id", BuildConfig.APPLICATION_ID)
-                put("version_code", BuildConfig.VERSION_CODE)
-                put("version_name", BuildConfig.VERSION_NAME)
-                put("core_version", BuildConfig.CORE_VERSION)
-                put("update_repo", BuildConfig.UPDATE_REPO)
-                put("allow_ui_hot_update", BuildConfig.ALLOW_UI_HOT_UPDATE)
-            }.toString()
+    /**
+     * Re-binds both the AndroidX `WebMessageListener` bridge and an origin-scoped
+     * legacy direct-method shim on `window.__DF_ANDROID__` so older WebUI bundles
+     * calling `window.__DF_ANDROID__.checkApkUpdate()` / `openHostMenu()` / `getHostInfo()`
+     * continue working seamlessly alongside the M1 `postMessage` protocol.
+     */
+    private fun updateBridgeAllowedOrigins(origins: Set<String>) {
+        if (::nativeAudioRecorder.isInitialized && nativeAudioRecorder.isRecording()) {
+            nativeAudioRecorder.cancel()
         }
+        if (::shakeDiceDetector.isInitialized) {
+            shakeDiceDetector.setArmed(false)
+        }
+        if (::nfcController.isInitialized) {
+            nfcController.stopSession(reason = "origin_changed")
+        }
+        bridgeHost.updateAllowedOrigins(origins)
+        val supportsDocStart = runCatching {
+            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        }.getOrDefault(false)
+        if (!supportsDocStart) return
 
-        @JavascriptInterface
-        fun checkApkUpdate() {
-            runOnUiThread { checkForApkUpdate(silent = false) }
+        runOnUiThread {
+            runCatching { legacyCompatScriptHandler?.remove() }
+            legacyCompatScriptHandler = null
+            if (origins.isEmpty()) return@runOnUiThread
+            val script = buildLegacyBridgeCompatScript(bridgeHost.buildHostInfoJson().toString())
+            legacyCompatScriptHandler = runCatching {
+                WebViewCompat.addDocumentStartJavaScript(webView, script, origins)
+            }.getOrNull()
         }
+    }
 
-        @JavascriptInterface
-        fun openHostMenu() {
-            runOnUiThread { showControlCenter() }
-        }
-
-        @JavascriptInterface
-        fun resetUiBundle() {
-            runOnUiThread { confirmResetUiBundle() }
-        }
-
-        @JavascriptInterface
-        fun openHandoffSync() {
-            runOnUiThread { openUnifiedHandoffPage() }
-        }
-
-        @JavascriptInterface
-        fun saveBase64File(filename: String, mimeType: String, base64Data: String) {
-            NativeFileExporter.saveBase64Async(
-                activity = this@MainActivity,
-                executor = ioExecutor,
-                rawFilename = filename,
-                rawMimeType = mimeType,
-                base64Data = base64Data,
-            )
-        }
-
-        @JavascriptInterface
-        fun syncSystemBars(bgHex: String, isLight: Boolean) {
-            runOnUiThread { applyDynamicSystemBarTheme(bgHex, isLight) }
-        }
-
-        @JavascriptInterface
-        fun syncLocale(locale: String) {
-            HostStrings.setLocale(applicationContext, locale)
-            runOnUiThread {
-                if (::floatingControlButton.isInitialized) {
-                    floatingControlButton.contentDescription = HostStrings.t("cc_cdesc")
-                }
-            }
-        }
+    private fun buildLegacyBridgeCompatScript(hostInfoJson: String): String {
+        val infoLit = JSONObject.quote(hostInfoJson)
+        return """
+            (function(){
+              try {
+                var b = window.__DF_ANDROID__;
+                if (!b || typeof b.postMessage !== 'function') return;
+                var def = function(name, fn) {
+                  try {
+                    if (typeof b[name] !== 'function') {
+                      Object.defineProperty(b, name, { value: fn, configurable: true, writable: false });
+                    }
+                  } catch (e) {}
+                };
+                var send = function(method, params) {
+                  b.postMessage(JSON.stringify({ method: method, params: params || {} }));
+                };
+                def('getHostInfo', function() { return $infoLit; });
+                def('checkApkUpdate', function() { send('checkApkUpdate'); });
+                def('openHostMenu', function() { send('openHostMenu'); });
+                def('restartApp', function() { send('restartApp'); });
+                def('resetUiBundle', function() { send('resetUiBundle'); });
+                def('openHandoffSync', function() { send('openHandoffSync'); });
+                def('saveBase64File', function(filename, mimeType, base64Data) {
+                  send('saveBase64File', { filename: String(filename || ''), mimeType: String(mimeType || ''), base64Data: String(base64Data || '') });
+                });
+                def('syncSystemBars', function(bgHex, isLight) {
+                  send('syncSystemBars', { bgHex: String(bgHex || ''), isLight: Boolean(isLight) });
+                });
+                def('syncLocale', function(locale) {
+                  send('syncLocale', { locale: String(locale || '') });
+                });
+              } catch (e) {}
+            })();
+        """.trimIndent()
     }
 
     companion object {
         private const val PREFS_NAME = "diceframe_android_prefs"
-        private const val KEY_REMOTE_MODE = "remote_mode"
-        private const val KEY_REMOTE_URL = "remote_url"
         private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
         private const val KEY_SKIPPED_VERSION_CODE = "skipped_version_code"
         private const val AUTO_UPDATE_COOLDOWN_MS = 12L * 60L * 60L * 1000L

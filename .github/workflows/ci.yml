@@ -98,11 +98,14 @@ jobs:
 
       - name: Compile Kotlin, run JVM unit tests, Android Lint & detekt
         run: |
-          BUILD_PY=$(which python3)
-          gradle compileDebugKotlin testDebugUnitTest lintDebug detekt \
-            -PDF_BUILD_PYTHON="$BUILD_PY" \
+          gradle :app:compileDebugKotlin :app:testDebugUnitTest :app:lintDebug :app:detekt \
             -PDF_SKIP_CHAQUOPY_PIP=true \
-            --stacktrace
+            -x findDebugPythonCommand \
+            -x generateDebugPythonProxies \
+            -x generateDebugPythonRequirements \
+            -x mergeDebugPythonSources \
+            -x extractDebugPythonBuildPackages \
+            --no-daemon --stacktrace
 
       - name: Upload Kotlin check reports on failure
         if: failure()

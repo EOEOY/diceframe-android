@@ -57,6 +57,7 @@ flowchart TB
 | `filesDir/diceframe_data/` | 用户持久化数据（存档、数据库、配置、媒体、`.android_local_owner_token`、`ui_bundles/`） | **严禁清空或破坏**，原地覆盖升级必须完整保留 |
 | `cacheDir/updates/` | `AppUpdater` 下载并校验中的 APK 缓存，经 `FileProvider` (`apk_updates`) 交给系统安装器 | 下次检查下载前清理旧包 |
 | `cacheDir/exports/` | `NativeFileExporter` 临时分享副本，经 `FileProvider` (`exports`) 唤起系统分享，最多保留 6 份 | 可安全清理 |
+| `cacheDir/shared/` | `FileShareBridge` 系统分享临时文件，经 `FileProvider` (`shared_exports`) 分享 | 可安全清理 |
 | `Download/DiceFrame/` | Android 10+ 经 `MediaStore.Downloads` 写入的用户导出文件（无需存储权限） | 用户自行管理 |
 
 ---
@@ -96,20 +97,21 @@ flowchart TB
 
 ## 4. Stable Surface（稳定契约清单）
 
-### 4.1 WebView JS Bridge (`window.__DF_ANDROID__`)
+### 4.1 可插拔原生能力桥接 (`window.__DF_ANDROID__` / `CapabilityCatalog`)
 
-由 `MainActivity.AndroidHostBridge` 注入，供 `frontend-v3` 与 `android_server.py` 注入脚本调用：
+由 `AndroidBridgeHost` 通过 AndroidX `WebViewCompat.addWebMessageListener` + `OriginGuard` 来源白名单注入，所有原生能力均经由 `CapabilityCatalog.REGISTERED_MODULES` 统一装配（`CapabilityArchitectureTest` 与 `scripts/check_repo_hygiene.py` 双向强校验）：
 
-| 方法 | 参数 | 行为与契约 |
-| --- | --- | --- |
-| `getHostInfo(): String` | 无 | 返回 JSON：`platform="android"`、`platform_channel="android-apk"`、`application_id`、`version_code`、`version_name`、`core_version`、`update_repo`、`allow_ui_hot_update` |
-| `checkApkUpdate()` | 无 | 切回主线程触发手动 App 更新检查弹窗 |
-| `openHostMenu()` | 无 | 切回主线程打开原生控制中心底部抽屉 |
-| `resetUiBundle()` | 无 | 切回主线程弹出确认框，清理 `diceframe_data/ui_bundles/{active.json,.remote_cache.json}` 与 WebView 缓存 |
-| `openHandoffSync()` | 无 | 切回主线程导航到 WebUI 统一跨端接力页 |
-| `saveBase64File(filename, mimeType, base64Data)` | 文件名、MIME、Base64 字符串 | 异步校验大小（<= 64 MB）、清洗文件名、写入 `Download/DiceFrame/` 并弹出分享提示 |
-| `syncSystemBars(bgHex, isLight)` | `#RRGGBB`、是否浅色底 | 切回主线程更新根背景色与状态栏/手势导航栏图标明暗 |
-| `syncLocale(locale)` | 语言代码（如 `zh-CN`、`en`、`ja`、`de`、`ru`） | 规范化并持久化宿主五语偏好，实时同步原生 UI 文案 |
+| 模块 (`app/src/main/kotlin/com/diceframe/app/capabilities/`) | 职责摘要 |
+| --- | --- |
+| `CoreHostCapability` | 宿主信息聚合（`getHostInfo`：`platform="android"`、`platform_channel="android-apk"`、`transport="androidx_web_message_listener"`、`capabilities` 等）、更新检查、控制中心、重置内置前端、状态栏与语言同步 |
+| `WebViewHealthCapability` | Android System WebView 版本健康检查与商店升级引导 |
+| `HapticsCapability` | 3 档高清触觉反馈（`HapticsManager`） |
+| `QrScanCapability` | 零 GMS 离线扫码（CameraX + ZXing，`QrScanActivity` + `QrLinkParser`） |
+| `NativeAudioCapability` | 局域网/本地原生录音捕获（`NativeAudioRecorder`） |
+| `LocalCardVaultCapability` | 跨源本地角色卡保险库读写（`LocalCardVaultBridge`） |
+| `FileShareCapability` | 原生文件导出、系统分享与外部文件接收（`FileShareBridge` + `NativeFileExporter`） |
+| `ShakeDiceCapability` | 摇一摇掷骰传感器状态机（`ShakeDiceDetector`） |
+| `NfcCapability` | NFC 物理标签读写与 HCE 碰一碰传卡（`NfcController` + `NfcProtocol` + `DiceFrameHceService`） |
 
 ### 4.2 Chaquopy Kotlin → Python 入口 (`android_server.py`)
 

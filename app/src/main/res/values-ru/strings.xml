@@ -6,4 +6,6 @@
     <string name="notif_title">Локальный движок DiceFrame работает</string>
     <string name="notif_text_starting">Запуск локального движка DiceFrame…</string>
     <string name="notif_text_ready">Локальный сервер готов: %1$s</string>
+    <string name="nfc_hce_service_desc">DiceFrame NFC передача касанием</string>
+    <string name="nfc_hce_aid_group_desc">Передача карт персонажей и приглашений DiceFrame</string>
 </resources>

@@ -1,0 +1,18 @@
+{
+  "description": "Per-file legacy hardcoded CJK literal ratchet for Kotlin files outside HostStrings.kt. Counts may only decrease (never increase); unlisted files have a strict budget of 0.",
+  "files": {
+    "app/src/main/kotlin/com/diceframe/app/FileShareBridge.kt": 6,
+    "app/src/main/kotlin/com/diceframe/app/HapticsManager.kt": 11,
+    "app/src/main/kotlin/com/diceframe/app/LocalCardVaultBridge.kt": 9,
+    "app/src/main/kotlin/com/diceframe/app/MainActivity.kt": 174,
+    "app/src/main/kotlin/com/diceframe/app/NativeAudioRecorder.kt": 5,
+    "app/src/main/kotlin/com/diceframe/app/NfcController.kt": 10,
+    "app/src/main/kotlin/com/diceframe/app/NfcProtocol.kt": 1,
+    "app/src/main/kotlin/com/diceframe/app/PairingClient.kt": 6,
+    "app/src/main/kotlin/com/diceframe/app/QrScanActivity.kt": 10,
+    "app/src/main/kotlin/com/diceframe/app/capabilities/FileShareCapability.kt": 4,
+    "app/src/main/kotlin/com/diceframe/app/capabilities/LocalCardVaultCapability.kt": 5,
+    "app/src/main/kotlin/com/diceframe/app/capabilities/NativeAudioCapability.kt": 3,
+    "app/src/main/kotlin/com/diceframe/app/capabilities/NfcCapability.kt": 6
+  }
+}

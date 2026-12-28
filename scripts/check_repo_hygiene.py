@@ -32,8 +32,8 @@ FORBIDDEN_EXACT = {
     "app/src/main/assets/diceframe_assets.sha256",
 }
 
-_JS_INTERFACE_RE = re.compile(r"@JavascriptInterface\s+(?:@\w+(?:\([^)]*\))?\s+)*fun\s+(\w+)\s*\(")
-_DOC_BRIDGE_ROW_RE = re.compile(r"^\|\s*`(\w+)\([^`]*`", re.MULTILINE)
+_CAPABILITY_ENTRY_RE = re.compile(r"\b(\w+Capability)::class\.java\.name\b")
+_DOC_CAPABILITY_ROW_RE = re.compile(r"^\|\s*`(\w+Capability)`", re.MULTILINE)
 
 
 def check_tracked_files(repo_root: Path = REPO_ROOT) -> list[str]:
@@ -73,8 +73,13 @@ def check_manifest_security(manifest_path: Path = MANIFEST_PATH) -> list[str]:
 
     for service in app.findall("service"):
         name = service.attrib.get(f"{ANDROID_NS}name", "")
-        if service.attrib.get(f"{ANDROID_NS}exported") != "false":
-            errors.append(f'Service {name} must keep android:exported="false"')
+        exported = service.attrib.get(f"{ANDROID_NS}exported")
+        permission = service.attrib.get(f"{ANDROID_NS}permission", "")
+        # Android HCE services must be exported=true gated by BIND_NFC_SERVICE.
+        if exported == "true" and permission == "android.permission.BIND_NFC_SERVICE":
+            continue
+        if exported != "false":
+            errors.append(f'Service {name} must keep android:exported="false" (unless gated by BIND_NFC_SERVICE)')
 
     for provider in app.findall("provider"):
         name = provider.attrib.get(f"{ANDROID_NS}name", "")
@@ -89,7 +94,7 @@ def check_file_provider_paths(file_paths_xml: Path = FILE_PATHS_XML) -> list[str
     if not file_paths_xml.is_file():
         return [f"Missing file_paths.xml at {file_paths_xml}"]
     root = ET.parse(file_paths_xml).getroot()
-    allowed_paths = {"updates/", "exports/"}
+    allowed_paths = {"updates/", "exports/", "shared/"}
     for child in root:
         if child.tag != "cache-path":
             errors.append(
@@ -104,43 +109,42 @@ def check_file_provider_paths(file_paths_xml: Path = FILE_PATHS_XML) -> list[str
     return errors
 
 
-def extract_js_bridge_methods(kotlin_dir: Path = KOTLIN_DIR) -> set[str]:
-    methods: set[str] = set()
-    for kt_file in sorted(kotlin_dir.rglob("*.kt")):
-        content = strip_kotlin_comments(kt_file.read_text(encoding="utf-8"))
-        for match in _JS_INTERFACE_RE.finditer(content):
-            methods.add(match.group(1))
-    return methods
+def extract_registered_capabilities(kotlin_dir: Path = KOTLIN_DIR) -> set[str]:
+    catalog = kotlin_dir / "com" / "diceframe" / "app" / "capabilities" / "CapabilityCatalog.kt"
+    if not catalog.is_file():
+        return set()
+    content = strip_kotlin_comments(catalog.read_text(encoding="utf-8"))
+    return {match.group(1) for match in _CAPABILITY_ENTRY_RE.finditer(content)}
 
 
-def extract_documented_bridge_methods(arch_doc: Path = ARCH_DOC_PATH) -> set[str]:
+def extract_documented_capabilities(arch_doc: Path = ARCH_DOC_PATH) -> set[str]:
     text = arch_doc.read_text(encoding="utf-8")
     sec_start = text.find("### 4.1")
     if sec_start == -1:
         return set()
     sec_end = text.find("### 4.2", sec_start)
     section = text[sec_start:] if sec_end == -1 else text[sec_start:sec_end]
-    return {m.group(1) for m in _DOC_BRIDGE_ROW_RE.finditer(section)}
+    return {m.group(1) for m in _DOC_CAPABILITY_ROW_RE.finditer(section)}
 
 
-def check_js_bridge_docs(kotlin_dir: Path = KOTLIN_DIR, arch_doc: Path = ARCH_DOC_PATH) -> tuple[list[str], set[str]]:
-    methods = extract_js_bridge_methods(kotlin_dir)
+def check_capability_docs(kotlin_dir: Path = KOTLIN_DIR, arch_doc: Path = ARCH_DOC_PATH) -> tuple[list[str], set[str]]:
+    modules = extract_registered_capabilities(kotlin_dir)
     errors: list[str] = []
-    if not methods:
-        return ["No @JavascriptInterface methods found in Kotlin sources"], methods
+    if not modules:
+        return ["No registered capability modules found in CapabilityCatalog.kt"], modules
     if not arch_doc.is_file():
-        return [f"Missing architecture doc: {arch_doc}"], methods
+        return [f"Missing architecture doc: {arch_doc}"], modules
 
-    documented = extract_documented_bridge_methods(arch_doc)
-    for method in sorted(methods - documented):
+    documented = extract_documented_capabilities(arch_doc)
+    for mod in sorted(modules - documented):
         errors.append(
-            f"@JavascriptInterface method '{method}' is not documented in docs/ARCHITECTURE.md (§4.1)"
+            f"Capability module '{mod}' is registered in CapabilityCatalog.kt but missing from docs/ARCHITECTURE.md (§4.1)"
         )
-    for stale in sorted(documented - methods):
+    for stale in sorted(documented - modules):
         errors.append(
-            f"docs/ARCHITECTURE.md (§4.1) documents non-existent @JavascriptInterface method '{stale}'"
+            f"docs/ARCHITECTURE.md (§4.1) documents non-existent capability module '{stale}'"
         )
-    return errors, methods
+    return errors, modules
 
 
 def check_gradle_invariants(gradle_path: Path = APP_GRADLE_PATH) -> list[str]:
@@ -164,16 +168,16 @@ def run_audit(repo_root: Path = REPO_ROOT) -> list[str]:
     errors.extend(check_tracked_files(repo_root))
     errors.extend(check_manifest_security(repo_root / "app" / "src" / "main" / "AndroidManifest.xml"))
     errors.extend(check_file_provider_paths(repo_root / "app" / "src" / "main" / "res" / "xml" / "file_paths.xml"))
-    bridge_errors, methods = check_js_bridge_docs(
+    cap_errors, modules = check_capability_docs(
         repo_root / "app" / "src" / "main" / "kotlin",
         repo_root / "docs" / "ARCHITECTURE.md",
     )
-    errors.extend(bridge_errors)
+    errors.extend(cap_errors)
     errors.extend(check_gradle_invariants(repo_root / "app" / "build.gradle.kts"))
     if not errors:
         print(
             f"[check_repo_hygiene] OK: git hygiene clean, Manifest/FileProvider/Gradle invariants valid, "
-            f"{len(methods)} JS Bridge methods documented."
+            f"{len(modules)} registered capability modules documented."
         )
     return errors
 
