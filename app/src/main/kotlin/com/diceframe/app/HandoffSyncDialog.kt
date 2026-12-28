@@ -1,14 +1,7 @@
 package com.diceframe.app
 
 import android.app.Activity
-import android.text.InputType
-import android.widget.CheckBox
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -22,9 +15,8 @@ import java.util.concurrent.ExecutorService
  * - Channel A: Direct / LAN / Tailscale peer sync (via /api/pairing + /api/sync/handoff/peers)
  * - Channel B: End-to-end encrypted WebDAV snapshot relay (/api/sync/handoff/webdav)
  *
- * All network operations run through the embedded local Python engine at 127.0.0.1:<port>
- * so packaging, memory extraction, 3-way conflict detection, backup creation, and AES-256-GCM
- * encryption stay 100% single-sourced with the desktop server.
+ * Uses DfSheetDialog exclusively so every menu, input form, loading card, and conflict prompt
+ * matches DiceFrame's dark-gold aesthetic with zero stock AlertDialogs.
  */
 class HandoffSyncDialog(
     private val activity: Activity,
@@ -40,11 +32,12 @@ class HandoffSyncDialog(
     fun show() {
         val snap = ServerStateBus.current
         if (snap.phase != ServerPhase.READY || snap.url.isBlank()) {
-            AlertDialog.Builder(activity)
-                .setTitle("跨端接力同步")
-                .setMessage("请先切换到「本机全量引擎」并等待本地引擎就绪后，再进行跨端接力同步。")
-                .setPositiveButton("确定", null)
-                .show()
+            DfSheetDialog.showConfirm(
+                activity = activity,
+                title = "跨端接力同步",
+                message = "请先切换到「本机全量引擎」并等待本地引擎就绪后，再进行跨端接力同步。",
+                positiveText = "确定",
+            )
             return
         }
 
@@ -55,7 +48,7 @@ class HandoffSyncDialog(
             items = listOf(
                 DfSheetDialog.ActionItem(
                     title = "局域网 / 直连电脑同步",
-                    subtitle = "扫码/配对码或密码直连电脑，一键拉取或推回对局",
+                    subtitle = "配对码或密码直连电脑，一键拉取或推回对局",
                     badge = "直连",
                     accent = true,
                 ) { showPeersMenu() },
@@ -124,83 +117,74 @@ class HandoffSyncDialog(
     }
 
     private fun showPairPeerForm() {
-        val container = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            val pad = dp(20)
-            setPadding(pad, dp(12), pad, dp(4))
-        }
-
-        val hintText = TextView(activity).apply {
-            text = "在电脑端 DiceFrame 打开「设置 → 设备配对」生成配对码，或直接填写电脑端主访问密码。"
-            textSize = 12f
-        }
-        val urlInput = EditText(activity).apply {
-            hint = "电脑地址，如 http://192.168.1.10:8080"
-            setSingleLine(true)
-        }
-        val labelInput = EditText(activity).apply {
-            hint = "备注名（可选，如 家里电脑）"
-            setSingleLine(true)
-        }
-        val codeInput = EditText(activity).apply {
-            hint = "一次性配对码（与下方密码二选一）"
-            setSingleLine(true)
-        }
-        val passwordInput = EditText(activity).apply {
-            hint = "或电脑主访问密码（选填）"
-            setSingleLine(true)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-
-        container.addView(hintText)
-        container.addView(urlInput)
-        container.addView(labelInput)
-        container.addView(codeInput)
-        container.addView(passwordInput)
-
-        AlertDialog.Builder(activity)
-            .setTitle("配对新电脑")
-            .setView(ScrollView(activity).apply { addView(container) })
-            .setPositiveButton("配对并对比") { _, _ ->
-                val url = urlInput.text.toString().trim()
-                if (url.isBlank()) {
-                    Toast.makeText(activity, "请输入电脑地址", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                val payload = JSONObject().apply {
-                    put("url", url)
-                    put("label", labelInput.text.toString().trim())
-                    put("code", codeInput.text.toString().trim())
-                    put("access_password", passwordInput.text.toString().trim())
-                }
-                runWithLoading("正在连接并配对电脑…") {
-                    callLocalApi("POST", "/api/sync/handoff/peers/pair", payload)
-                }.onSuccess { res ->
-                    val peer = res.json.optJSONObject("peer")
-                    if (peer != null) {
-                        val modeTip = if (peer.optBoolean("supports_handoff", false)) {
-                            "配对成功（支持完整双向接力与长期记忆同步）"
-                        } else {
-                            "配对成功（对方为旧版电脑端，已启用兼容拉取模式）"
-                        }
-                        Toast.makeText(activity, modeTip, Toast.LENGTH_LONG).show()
-                        compareWithPeer(peer)
+        DfSheetDialog.showFormSheet(
+            activity = activity,
+            title = "配对新电脑",
+            subtitle = "在电脑端 DiceFrame 打开「手机扫码 / 设备配对」生成配对码，或直接填写电脑端主访问密码。",
+            fields = listOf(
+                DfSheetDialog.FormField(
+                    key = "url",
+                    label = "电脑地址",
+                    hint = "如 http://192.168.1.10:8080",
+                ),
+                DfSheetDialog.FormField(
+                    key = "label",
+                    label = "设备备注（选填）",
+                    hint = "如 家里电脑",
+                ),
+                DfSheetDialog.FormField(
+                    key = "code",
+                    label = "一次性配对码（与下方密码二选一）",
+                    hint = "输入电脑端显示的配对码",
+                ),
+                DfSheetDialog.FormField(
+                    key = "password",
+                    label = "或电脑主访问密码（选填）",
+                    hint = "若已填配对码可留空",
+                    isPassword = true,
+                ),
+            ),
+            submitText = "配对并对比",
+        ) { values, _ ->
+            val url = values["url"].orEmpty().trim()
+            if (url.isBlank()) {
+                Toast.makeText(activity, "请输入电脑地址", Toast.LENGTH_SHORT).show()
+                return@showFormSheet
+            }
+            val payload = JSONObject().apply {
+                put("url", url)
+                put("label", values["label"].orEmpty().trim())
+                put("code", values["code"].orEmpty().trim())
+                put("access_password", values["password"].orEmpty().trim())
+            }
+            runWithLoading("正在连接并配对电脑…") {
+                callLocalApi("POST", "/api/sync/handoff/peers/pair", payload)
+            }.onSuccess { res ->
+                val peer = res.json.optJSONObject("peer")
+                if (peer != null) {
+                    val modeTip = if (peer.optBoolean("supports_handoff", false)) {
+                        "配对成功（支持完整双向接力与长期记忆同步）"
                     } else {
-                        showPeersMenu()
+                        "配对成功（对方为旧版电脑端，已启用兼容拉取模式）"
                     }
+                    Toast.makeText(activity, modeTip, Toast.LENGTH_LONG).show()
+                    compareWithPeer(peer)
+                } else {
+                    showPeersMenu()
                 }
             }
-            .setNegativeButton("取消", null)
-            .show()
+        }
     }
 
     private fun showDeletePeerPicker(peers: List<JSONObject>) {
-        val names = peers.map { "${it.optString("label")} (${it.optString("url")})" }.toTypedArray()
-        AlertDialog.Builder(activity)
-            .setTitle("删除已配对电脑")
-            .setItems(names) { _, idx ->
-                val peer = peers[idx]
-                val peerId = peer.optString("id")
+        val actions = peers.map { peer ->
+            val peerId = peer.optString("id")
+            DfSheetDialog.ActionItem(
+                title = peer.optString("label").ifBlank { peer.optString("url") },
+                subtitle = peer.optString("url"),
+                badge = "移除",
+                danger = true,
+            ) {
                 runWithLoading("正在移除配对记录…") {
                     callLocalApi("DELETE", "/api/sync/handoff/peers/$peerId")
                 }.onSuccess {
@@ -208,8 +192,15 @@ class HandoffSyncDialog(
                     showPeersMenu()
                 }
             }
-            .setNegativeButton("取消", null)
-            .show()
+        }
+        DfSheetDialog.showActionSheet(
+            activity = activity,
+            title = "删除已配对电脑",
+            subtitle = "点击要移除的电脑主机记录（不影响电脑上的游戏存档）",
+            items = actions,
+            footerActionText = "取消",
+            onFooterAction = { showPeersMenu() },
+        )
     }
 
     private fun compareWithPeer(peer: JSONObject) {
@@ -221,11 +212,12 @@ class HandoffSyncDialog(
             val mode = res.json.optString("mode", "handoff")
             val items = res.json.optJSONArray("items") ?: JSONArray()
             if (items.length() == 0) {
-                AlertDialog.Builder(activity)
-                    .setTitle(peerName)
-                    .setMessage("手机和电脑目前都没有可同步的对局。")
-                    .setPositiveButton("确定", null)
-                    .show()
+                DfSheetDialog.showConfirm(
+                    activity = activity,
+                    title = peerName,
+                    message = "手机和电脑目前都没有可同步的对局。",
+                    positiveText = "确定",
+                )
                 return@onSuccess
             }
 
@@ -254,36 +246,55 @@ class HandoffSyncDialog(
     }
 
     private fun showPeerItemActions(peer: JSONObject, mode: String, item: JSONObject) {
-        val peerId = peer.optString("id")
         val syncId = item.optString("sync_id")
         val worldName = item.optString("world_name").ifBlank { syncId }
         val hasLocal = item.optJSONObject("local") != null
         val hasRemote = item.optJSONObject("remote") != null
 
-        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        val actions = mutableListOf<DfSheetDialog.ActionItem>()
         if (hasRemote) {
-            actions.add("⬇️ 从电脑拉取到手机（含聊天记录与记忆）" to {
-                executePeerTransfer(peer, isPush = false, syncId = syncId, strategy = "fast_forward")
-            })
+            actions.add(
+                DfSheetDialog.ActionItem(
+                    title = "从电脑拉取到手机",
+                    subtitle = "同步最新状态、聊天记录、媒体与长期记忆（覆盖前自动备份）",
+                    badge = "拉取",
+                    accent = true,
+                ) {
+                    executePeerTransfer(peer, isPush = false, syncId = syncId, strategy = "fast_forward")
+                }
+            )
         }
         if (hasLocal && mode != "legacy_compat") {
-            actions.add("⬆️ 推送手机进度到电脑" to {
-                executePeerTransfer(peer, isPush = true, syncId = syncId, strategy = "fast_forward")
-            })
+            actions.add(
+                DfSheetDialog.ActionItem(
+                    title = "推送手机进度到电脑",
+                    subtitle = "把手机离线游玩的新回合与记忆完整交接回电脑",
+                    badge = "推送",
+                    accent = true,
+                ) {
+                    executePeerTransfer(peer, isPush = true, syncId = syncId, strategy = "fast_forward")
+                }
+            )
         }
         if (hasLocal && mode == "legacy_compat") {
-            actions.add("ℹ️ 旧版电脑暂不支持手机推送（升级电脑端后自动开启）" to {
-                Toast.makeText(activity, "电脑端升级到含接力同步的版本后即可直接推送回电脑", Toast.LENGTH_LONG).show()
-            })
+            actions.add(
+                DfSheetDialog.ActionItem(
+                    title = "旧版电脑暂不支持手机推送",
+                    subtitle = "电脑端合入跨端接力更新后自动开启双向推送",
+                    badge = "提示",
+                ) {
+                    Toast.makeText(activity, "电脑端升级后即可直接推送回电脑", Toast.LENGTH_LONG).show()
+                }
+            )
         }
 
-        AlertDialog.Builder(activity)
-            .setTitle("$worldName · ${statusBadge(item.optString("status"), remoteLabel = "电脑")}")
-            .setItems(actions.map { it.first }.toTypedArray()) { _, idx ->
-                actions[idx].second.invoke()
-            }
-            .setNegativeButton("取消", null)
-            .show()
+        DfSheetDialog.showActionSheet(
+            activity = activity,
+            title = worldName,
+            subtitle = "当前状态：${statusBadge(item.optString("status"), remoteLabel = "电脑")}",
+            items = actions,
+            footerActionText = "取消",
+        )
     }
 
     private fun executePeerTransfer(
@@ -300,7 +311,7 @@ class HandoffSyncDialog(
             put("strategy", strategy)
         }
 
-        runWithLoading(loadingMsg, handleConflictExternally = true) {
+        runWithLoading(loadingMsg) {
             callLocalApi("POST", path, payload)
         }.onResult { res ->
             if (res.status == 409 || res.json.optString("error_code") == "HANDOFF_CONFLICT") {
@@ -328,12 +339,14 @@ class HandoffSyncDialog(
             if (!isPush) {
                 onLocalDataChanged()
             }
-            AlertDialog.Builder(activity)
-                .setTitle("接力同步完成")
-                .setMessage(msg)
-                .setPositiveButton("重新对比") { _, _ -> compareWithPeer(peer) }
-                .setNegativeButton("完成", null)
-                .show()
+            DfSheetDialog.showConfirm(
+                activity = activity,
+                title = "接力同步完成",
+                message = msg,
+                positiveText = "重新对比",
+                onPositive = { compareWithPeer(peer) },
+                negativeText = "完成",
+            )
         }
     }
 
@@ -345,7 +358,7 @@ class HandoffSyncDialog(
         }.onSuccess { res ->
             val cfg = res.json.optJSONObject("webdav") ?: JSONObject()
             val configured = cfg.optBoolean("enabled", false) && cfg.optString("url").isNotBlank()
-            val encTag = if (cfg.optBoolean("encrypted", false)) "已启用端到端加密" else "未加密"
+            val encTag = if (cfg.optBoolean("encrypted", false)) "端到端加密" else "未加密"
             val options = mutableListOf<DfSheetDialog.ActionItem>()
             if (configured) {
                 options.add(
@@ -376,81 +389,72 @@ class HandoffSyncDialog(
     }
 
     private fun showWebDavConfigForm(existing: JSONObject) {
-        val container = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            val pad = dp(20)
-            setPadding(pad, dp(12), pad, dp(4))
-        }
+        val hasPw = existing.optBoolean("password_configured", false)
+        val hasPp = existing.optBoolean("passphrase_configured", false)
 
-        val tip = TextView(activity).apply {
-            text = "支持坚果云、Alist、Nextcloud 或自建 WebDAV。勾选加密后，所有对局包均在本机 AES-256-GCM 加密后上传，网盘无法查看内容。"
-            textSize = 12f
-        }
-        val urlInput = EditText(activity).apply {
-            hint = "WebDAV 地址，如 https://dav.jianguoyun.com/dav"
-            setText(existing.optString("url"))
-            setSingleLine(true)
-        }
-        val dirInput = EditText(activity).apply {
-            hint = "云端目录名（默认 diceframe-handoff）"
-            setText(existing.optString("remote_dir", "diceframe-handoff"))
-            setSingleLine(true)
-        }
-        val userInput = EditText(activity).apply {
-            hint = "WebDAV 账号 / 邮箱"
-            setText(existing.optString("username"))
-            setSingleLine(true)
-        }
-        val passInput = EditText(activity).apply {
-            val hasPw = existing.optBoolean("password_configured", false)
-            hint = if (hasPw) "应用密码（留空则保持已保存密码不变）" else "WebDAV 应用密码"
-            setSingleLine(true)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-        val encCheckbox = CheckBox(activity).apply {
-            text = "启用端到端加密 (AES-256-GCM)"
-            isChecked = existing.optBoolean("encrypted", true)
-        }
-        val passphraseInput = EditText(activity).apply {
-            val hasPp = existing.optBoolean("passphrase_configured", false)
-            hint = if (hasPp) "端到端加密口令（留空保持不变，PC 与手机须一致）" else "端到端加密口令（PC 与手机须一致）"
-            setSingleLine(true)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-
-        container.addView(tip)
-        container.addView(urlInput)
-        container.addView(dirInput)
-        container.addView(userInput)
-        container.addView(passInput)
-        container.addView(encCheckbox)
-        container.addView(passphraseInput)
-
-        AlertDialog.Builder(activity)
-            .setTitle("配置 WebDAV 云端中转")
-            .setView(ScrollView(activity).apply { addView(container) })
-            .setPositiveButton("保存") { _, _ ->
-                val url = urlInput.text.toString().trim()
-                val payload = JSONObject().apply {
-                    put("enabled", url.isNotBlank())
-                    put("url", url)
-                    put("remote_dir", dirInput.text.toString().trim().ifBlank { "diceframe-handoff" })
-                    put("username", userInput.text.toString().trim())
-                    put("encrypted", encCheckbox.isChecked)
-                    val pw = passInput.text.toString()
-                    if (pw.isNotEmpty()) put("password", pw)
-                    val pp = passphraseInput.text.toString()
-                    if (pp.isNotEmpty()) put("passphrase", pp)
-                }
-                runWithLoading("正在保存 WebDAV 配置…") {
-                    callLocalApi("POST", "/api/sync/handoff/webdav/config", payload)
-                }.onSuccess {
-                    Toast.makeText(activity, "WebDAV 配置已保存", Toast.LENGTH_SHORT).show()
-                    showWebDavMenu()
-                }
+        DfSheetDialog.showFormSheet(
+            activity = activity,
+            title = "配置 WebDAV 云端中转",
+            subtitle = "支持坚果云、Alist、Nextcloud 或自建 WebDAV。勾选加密后，对局包均在本机 AES-256-GCM 加密后上传，网盘无法查看内容。",
+            fields = listOf(
+                DfSheetDialog.FormField(
+                    key = "url",
+                    label = "WebDAV 地址",
+                    hint = "如 https://dav.jianguoyun.com/dav",
+                    initialValue = existing.optString("url"),
+                ),
+                DfSheetDialog.FormField(
+                    key = "remote_dir",
+                    label = "云端目录名",
+                    hint = "默认 diceframe-handoff",
+                    initialValue = existing.optString("remote_dir", "diceframe-handoff"),
+                ),
+                DfSheetDialog.FormField(
+                    key = "username",
+                    label = "WebDAV 账号 / 邮箱",
+                    hint = "填写网盘账号",
+                    initialValue = existing.optString("username"),
+                ),
+                DfSheetDialog.FormField(
+                    key = "password",
+                    label = "WebDAV 应用密码",
+                    hint = if (hasPw) "留空则保持已保存密码不变" else "填写应用专用密码",
+                    isPassword = true,
+                ),
+                DfSheetDialog.FormField(
+                    key = "encrypted",
+                    label = "启用端到端加密 (AES-256-GCM)",
+                    isCheckbox = true,
+                    initialChecked = existing.optBoolean("encrypted", true),
+                ),
+                DfSheetDialog.FormField(
+                    key = "passphrase",
+                    label = "端到端加密口令（PC 与手机须一致）",
+                    hint = if (hasPp) "留空则保持已保存口令不变" else "自定义加密口令",
+                    isPassword = true,
+                ),
+            ),
+            submitText = "保存配置",
+        ) { values, checks ->
+            val url = values["url"].orEmpty().trim()
+            val payload = JSONObject().apply {
+                put("enabled", url.isNotBlank())
+                put("url", url)
+                put("remote_dir", values["remote_dir"].orEmpty().trim().ifBlank { "diceframe-handoff" })
+                put("username", values["username"].orEmpty().trim())
+                put("encrypted", checks["encrypted"] ?: true)
+                val pw = values["password"].orEmpty()
+                if (pw.isNotEmpty()) put("password", pw)
+                val pp = values["passphrase"].orEmpty()
+                if (pp.isNotEmpty()) put("passphrase", pp)
             }
-            .setNegativeButton("取消", null)
-            .show()
+            runWithLoading("正在保存 WebDAV 配置…") {
+                callLocalApi("POST", "/api/sync/handoff/webdav/config", payload)
+            }.onSuccess {
+                Toast.makeText(activity, "WebDAV 配置已保存", Toast.LENGTH_SHORT).show()
+                showWebDavMenu()
+            }
+        }
     }
 
     private fun compareWithWebDav() {
@@ -459,11 +463,12 @@ class HandoffSyncDialog(
         }.onSuccess { res ->
             val items = res.json.optJSONArray("items") ?: JSONArray()
             if (items.length() == 0) {
-                AlertDialog.Builder(activity)
-                    .setTitle("WebDAV 云端接力")
-                    .setMessage("手机与云端目前都没有对局记录。")
-                    .setPositiveButton("确定", null)
-                    .show()
+                DfSheetDialog.showConfirm(
+                    activity = activity,
+                    title = "WebDAV 云端接力",
+                    message = "手机与云端目前都没有对局记录。",
+                    positiveText = "确定",
+                )
                 return@onSuccess
             }
             val actions = mutableListOf<DfSheetDialog.ActionItem>()
@@ -490,25 +495,39 @@ class HandoffSyncDialog(
         val hasLocal = item.optJSONObject("local") != null
         val hasRemote = item.optJSONObject("remote") != null
 
-        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        val actions = mutableListOf<DfSheetDialog.ActionItem>()
         if (hasLocal) {
-            actions.add("☁️⬆️ 上传手机进度到云端" to {
-                executeWebDavTransfer(isPush = true, syncId = syncId, strategy = "fast_forward")
-            })
+            actions.add(
+                DfSheetDialog.ActionItem(
+                    title = "上传手机进度到云端",
+                    subtitle = "打包存档与长期记忆，按配置加密后上传至 WebDAV",
+                    badge = "上传",
+                    accent = true,
+                ) {
+                    executeWebDavTransfer(isPush = true, syncId = syncId, strategy = "fast_forward")
+                }
+            )
         }
         if (hasRemote) {
-            actions.add("☁️⬇️ 从云端拉取到手机" to {
-                executeWebDavTransfer(isPush = false, syncId = syncId, strategy = "fast_forward")
-            })
+            actions.add(
+                DfSheetDialog.ActionItem(
+                    title = "从云端拉取到手机",
+                    subtitle = "下载并解密云端快照恢复到本机（覆盖前自动备份）",
+                    badge = "拉取",
+                    accent = true,
+                ) {
+                    executeWebDavTransfer(isPush = false, syncId = syncId, strategy = "fast_forward")
+                }
+            )
         }
 
-        AlertDialog.Builder(activity)
-            .setTitle("$worldName · ${statusBadge(item.optString("status"), remoteLabel = "云端")}")
-            .setItems(actions.map { it.first }.toTypedArray()) { _, idx ->
-                actions[idx].second.invoke()
-            }
-            .setNegativeButton("取消", null)
-            .show()
+        DfSheetDialog.showActionSheet(
+            activity = activity,
+            title = worldName,
+            subtitle = "当前状态：${statusBadge(item.optString("status"), remoteLabel = "云端")}",
+            items = actions,
+            footerActionText = "取消",
+        )
     }
 
     private fun executeWebDavTransfer(isPush: Boolean, syncId: String, strategy: String) {
@@ -519,7 +538,7 @@ class HandoffSyncDialog(
             put("strategy", strategy)
         }
 
-        runWithLoading(loadingMsg, handleConflictExternally = true) {
+        runWithLoading(loadingMsg) {
             callLocalApi("POST", path, payload)
         }.onResult { res ->
             if (res.status == 409 || res.json.optString("error_code") == "HANDOFF_CONFLICT") {
@@ -543,12 +562,14 @@ class HandoffSyncDialog(
             if (!isPush) {
                 onLocalDataChanged()
             }
-            AlertDialog.Builder(activity)
-                .setTitle("WebDAV 接力完成")
-                .setMessage(msg)
-                .setPositiveButton("重新对比") { _, _ -> compareWithWebDav() }
-                .setNegativeButton("完成", null)
-                .show()
+            DfSheetDialog.showConfirm(
+                activity = activity,
+                title = "WebDAV 接力完成",
+                message = msg,
+                positiveText = "重新对比",
+                onPositive = { compareWithWebDav() },
+                negativeText = "完成",
+            )
         }
     }
 
@@ -575,17 +596,11 @@ class HandoffSyncDialog(
                     }
                 }
             }
-            val tv = TextView(activity).apply {
-                this.text = text.trim()
-                textSize = 12f
-                setTextIsSelectable(true)
-                setPadding(dp(20), dp(14), dp(20), dp(14))
-            }
-            AlertDialog.Builder(activity)
-                .setTitle("本机可接力对局 (${games.length()})")
-                .setView(ScrollView(activity).apply { addView(tv) })
-                .setPositiveButton("确定", null)
-                .show()
+            DfSheetDialog.showTextViewer(
+                activity = activity,
+                title = "本机可接力对局 (${games.length()})",
+                content = text.trim(),
+            )
         }
     }
 
@@ -607,18 +622,20 @@ class HandoffSyncDialog(
             if (remoteInfo != null) {
                 append("对方：第 ${remoteInfo.optInt("round_number")} 回合（记忆 ${remoteInfo.optInt("memory_count")} 条）\n")
             }
-            append("\n选择「强制覆盖$targetLabel」前，系统会自动把被覆盖方完整备份到 handoff_backups/ 目录。")
+            append("\n选择「覆盖$targetLabel」前，系统会自动把被覆盖方完整备份到 handoff_backups/ 目录。")
         }
 
-        val builder = AlertDialog.Builder(activity)
-            .setTitle("⚠ 检测到双端分叉冲突")
-            .setMessage(msg)
-            .setPositiveButton("覆盖$targetLabel（自动先备份）") { _, _ -> onOverwrite() }
-            .setNegativeButton("取消", null)
-        if (onCopy != null) {
-            builder.setNeutralButton("另存为新局（保留两份）") { _, _ -> onCopy() }
-        }
-        builder.show()
+        DfSheetDialog.showConfirm(
+            activity = activity,
+            title = "检测到双端分叉冲突",
+            message = msg,
+            positiveText = "覆盖$targetLabel（自动先备份）",
+            onPositive = onOverwrite,
+            neutralText = if (onCopy != null) "另存为新局（保留两份）" else null,
+            onNeutral = onCopy,
+            negativeText = "取消",
+            danger = true,
+        )
     }
 
     // ---- HTTP & UI Helpers ----
@@ -651,7 +668,7 @@ class HandoffSyncDialog(
         "remote_newer" -> "${remoteLabel}较新"
         "local_only" -> "仅手机有"
         "remote_only" -> "仅${remoteLabel}有"
-        "conflict" -> "⚠ 分叉冲突"
+        "conflict" -> "分叉冲突"
         else -> status
     }
 
@@ -696,7 +713,6 @@ class HandoffSyncDialog(
         val activity: Activity,
         val executor: ExecutorService,
         val loadingMessage: String,
-        val handleConflictExternally: Boolean,
         val block: () -> ApiResult,
     ) {
         fun onSuccess(handler: (ApiResult) -> Unit) {
@@ -705,25 +721,30 @@ class HandoffSyncDialog(
                     handler(res)
                 } else {
                     val errText = res.errorMessage.ifBlank { res.json.optString("error", "请求失败 (HTTP ${res.status})") }
-                    AlertDialog.Builder(activity)
-                        .setTitle("操作失败")
-                        .setMessage(errText)
-                        .setPositiveButton("确定", null)
-                        .show()
+                    DfSheetDialog.showConfirm(
+                        activity = activity,
+                        title = "操作失败",
+                        message = errText,
+                        positiveText = "确定",
+                        danger = true,
+                    )
                 }
             }
         }
 
         fun onResult(handler: (ApiResult) -> Unit) {
-            val loading = AlertDialog.Builder(activity)
-                .setMessage(loadingMessage)
-                .setCancelable(false)
-                .show()
+            val loading = DfSheetDialog.showProgress(
+                activity = activity,
+                title = "",
+                message = loadingMessage,
+            )
             executor.execute {
                 val res = block()
                 activity.runOnUiThread {
-                    runCatching { loading.dismiss() }
-                    handler(res)
+                    loading.dismiss()
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        handler(res)
+                    }
                 }
             }
         }
@@ -731,17 +752,16 @@ class HandoffSyncDialog(
 
     private fun runWithLoading(
         message: String,
-        handleConflictExternally: Boolean = false,
         block: () -> ApiResult,
-    ): PendingCall = PendingCall(activity, executor, message, handleConflictExternally, block)
+    ): PendingCall = PendingCall(activity, executor, message, block)
 
     private fun showError(title: String, message: String) {
-        AlertDialog.Builder(activity)
-            .setTitle(title)
-            .setMessage(message)
-            .setPositiveButton("确定", null)
-            .show()
+        DfSheetDialog.showConfirm(
+            activity = activity,
+            title = title,
+            message = message,
+            positiveText = "确定",
+            danger = true,
+        )
     }
-
-    private fun dp(value: Int): Int = (value * activity.resources.displayMetrics.density).toInt()
 }

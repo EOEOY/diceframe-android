@@ -164,6 +164,7 @@ def main() -> int:
         assert code == 200
         assert "<html" in html.lower() and 'id="app"' in html.lower()
         assert "Promise.withResolvers" in html, "ES2024 polyfill missing from served index.html"
+        assert "syncSystemBars" in html, "Immersive system bar theme bridge missing from served index.html"
         assert 'data-df-android-polyfill="1"' in html
         print(f"      / OK ({len(html)} bytes, ES2024 polyfill verified)")
 

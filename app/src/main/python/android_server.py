@@ -37,6 +37,7 @@ from pathlib import Path
 import secrets
 import sys
 import threading
+import time
 import traceback
 from typing import Any
 
@@ -53,7 +54,7 @@ _OS_LINK_LOCK = threading.Lock()
 PREFERRED_PORT_START = 18765
 PREFERRED_PORT_END = 18775
 
-# Lightweight ES2023/ES2024 polyfills for older Android System WebViews (Chromium < 119).
+# Lightweight ES2023/ES2024 polyfills + immersive system bar theme color bridge for Android WebView.
 _WEBVIEW_POLYFILL_SCRIPT = (
     "<script data-df-android-polyfill=\"1\">"
     "(function(){"
@@ -75,7 +76,35 @@ _WEBVIEW_POLYFILL_SCRIPT = (
     "if(fn.call(t,this[i],i,this))return this[i];}return undefined;};}"
     "if(!Array.prototype.findLastIndex){Array.prototype.findLastIndex=function(fn,t){for(var i=this.length-1;i>=0;i--){"
     "if(fn.call(t,this[i],i,this))return i;}return -1;};}"
+    "function _dfSyncBars(){"
+    "try{var b=window.__DF_ANDROID__;if(!b||typeof b.syncSystemBars!=='function')return;"
+    "var cs=getComputedStyle(document.documentElement);"
+    "var raw=(cs.getPropertyValue('--bg-canvas')||'').trim();"
+    "if(!raw&&document.body)raw=getComputedStyle(document.body).backgroundColor||'';"
+    "var probe=document.createElement('span');probe.style.color=raw||'#120F0C';probe.style.display='none';"
+    "if(document.body){document.body.appendChild(probe);var rgb=getComputedStyle(probe).color;document.body.removeChild(probe);}"
+    "else{var rgb='';}"
+    "var m=rgb.match(/rgba?\\((\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/);"
+    "if(!m)return;"
+    "var r=+m[1],g=+m[2],bl=+m[3];"
+    "var hex='#'+[r,g,bl].map(function(v){return v.toString(16).padStart(2,'0');}).join('');"
+    "var lum=(0.299*r+0.587*g+0.114*bl)/255;"
+    "b.syncSystemBars(hex,lum>0.55);}catch(e){}}"
+    "var _dfBarT=null;function _dfScheduleSync(){clearTimeout(_dfBarT);_dfBarT=setTimeout(_dfSyncBars,60);}"
+    "if(typeof window!=='undefined'){"
+    "document.addEventListener('DOMContentLoaded',function(){"
+    "_dfSyncBars();"
+    "try{new MutationObserver(_dfScheduleSync).observe(document.documentElement,{attributes:true,attributeFilter:['class','data-theme','data-skin','style']});}catch(e){}"
+    "});"
+    "window.addEventListener('load',_dfScheduleSync);"
+    "}"
     "})();</script>"
+)
+
+_ANDROID_MANIFEST_MIRRORS = (
+    "https://github.com/{repo}/releases/latest/download/android-manifest.json",
+    "https://ghfast.top/https://github.com/{repo}/releases/latest/download/android-manifest.json",
+    "https://gh-proxy.com/https://github.com/{repo}/releases/latest/download/android-manifest.json",
 )
 
 
@@ -179,6 +208,8 @@ class EmbeddedDiceFrameServer:
         self._android_version_name: str = ""
         self._update_repo: str = ""
         self._restart_requested: bool = False
+        self._cached_manifest: dict[str, Any] | None = None
+        self._cached_manifest_at: float = 0.0
 
     def start(
         self,
@@ -589,11 +620,37 @@ class EmbeddedDiceFrameServer:
             )
         )
 
+        async def _fetch_android_manifest(force: bool = False) -> dict[str, Any] | None:
+            repo = self._update_repo.strip()
+            if not repo:
+                return None
+            now = time.monotonic()
+            if not force and self._cached_manifest is not None and (now - self._cached_manifest_at) < 120.0:
+                return self._cached_manifest
+            import aiohttp
+
+            timeout = aiohttp.ClientTimeout(total=6)
+            headers = {"User-Agent": "DiceFrame-Android/1.0"}
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                for tmpl in _ANDROID_MANIFEST_MIRRORS:
+                    url = tmpl.format(repo=repo)
+                    try:
+                        async with session.get(url) as r:
+                            if r.status == 200:
+                                data = await r.json(content_type=None)
+                                if isinstance(data, dict) and data.get("version_code"):
+                                    self._cached_manifest = data
+                                    self._cached_manifest_at = now
+                                    return data
+                    except Exception:
+                        continue
+            return self._cached_manifest
+
         @web.middleware
         async def _android_runtime_middleware(request: web.Request, handler):
             path = request.path
 
-            # 1. Isolate PC updater & SIGINT restart endpoints on Android.
+            # 1. Route updater & SIGINT restart endpoints to Android APK channel.
             if path == "/api/system/update/status":
                 return web.json_response(
                     {
@@ -603,27 +660,53 @@ class EmbeddedDiceFrameServer:
                         "managed_by_host": True,
                         "can_self_update": False,
                         "install_kind": "android-apk",
-                        "current_version": __version__,
+                        "current_version": self._android_version_name or __version__,
                         "android_version_code": self._android_version_code,
                         "android_version_name": self._android_version_name,
                         "update_repo": self._update_repo,
+                        "self_update": {
+                            "supported": True,
+                            "mode": "android-apk",
+                            "hint": "由 Android 原生更新通道下载并校验 APK 覆盖安装。",
+                        },
+                        "rollback": {"available": False},
                     },
                     headers={"Cache-Control": "no-store"},
                 )
 
             if path == "/api/system/update/check":
+                force = request.query.get("force") in ("1", "true", "yes")
+                manifest = await _fetch_android_manifest(force=force)
+                current_label = self._android_version_name or __version__
+                latest_code = int((manifest or {}).get("version_code") or 0)
+                latest_label = str((manifest or {}).get("version_name") or current_label)
+                has_update = bool(manifest and latest_code > self._android_version_code)
+                notes = str((manifest or {}).get("notes") or "")
+                release_url = str((manifest or {}).get("release_url") or (f"https://github.com/{self._update_repo}/releases" if self._update_repo else ""))
                 return web.json_response(
                     {
                         "ok": True,
-                        "has_update": False,
+                        "channel": "android-apk",
                         "platform_channel": "android-apk",
                         "managed_by_host": True,
-                        "current_version": __version__,
-                        "latest_version": __version__,
+                        "update_available": has_update,
+                        "has_update": has_update,
+                        "current_version": current_label,
+                        "latest_version": latest_label,
+                        "release_notes": notes,
+                        "release_url": release_url,
+                        "releases_url": f"https://github.com/{self._update_repo}/releases" if self._update_repo else "",
+                        "latest": {
+                            "version": latest_label,
+                            "tag_name": str((manifest or {}).get("tag") or latest_label),
+                            "name": latest_label,
+                            "body": notes,
+                            "html_url": release_url,
+                        },
                         "android_version_code": self._android_version_code,
+                        "latest_android_version_code": latest_code,
                         "android_version_name": self._android_version_name,
                         "update_repo": self._update_repo,
-                        "message": "Android updates are managed via the native APK update channel (tap the DF button -> 检查 App 更新).",
                     },
                     headers={"Cache-Control": "no-store"},
                 )
@@ -638,7 +721,7 @@ class EmbeddedDiceFrameServer:
                         "ok": False,
                         "error_code": "android_managed_update",
                         "platform_channel": "android-apk",
-                        "error": "Android 端请点击右侧 DF 浮标 -> 检查 App 更新进行覆盖升级，不支持桌面压缩包自更新。",
+                        "error": "Android 端请点击右侧齿轮悬浮球 -> 检查 App 更新进行覆盖升级，不支持桌面压缩包自更新。",
                     },
                     status=400,
                     headers={"Cache-Control": "no-store"},
@@ -653,7 +736,7 @@ class EmbeddedDiceFrameServer:
                         "restarting": False,
                         "managed_by_host": True,
                         "platform_channel": "android-apk",
-                        "message": "请通过右侧 DF 浮标 -> 重启本机引擎完成重启。",
+                        "message": "请通过右侧齿轮悬浮球 -> 重启本机引擎完成重启。",
                     },
                     headers={"Cache-Control": "no-store"},
                 )
