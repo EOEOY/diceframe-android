@@ -2,10 +2,10 @@ package com.diceframe.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -18,7 +18,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -43,12 +42,15 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import com.diceframe.app.capabilities.CapabilityCatalog
+import com.diceframe.app.capabilities.CapabilityDependencies
+import com.diceframe.app.capabilities.CoreHostActions
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), CoreHostActions {
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
@@ -59,15 +61,26 @@ class MainActivity : AppCompatActivity() {
     private lateinit var errorScroll: ScrollView
     private lateinit var errorText: TextView
     private lateinit var retryButton: Button
+    private lateinit var scanButton: Button
     private lateinit var remoteButton: Button
     private lateinit var floatingMenuButton: TextView
+
+    private lateinit var hostPrefs: HostPrefs
+    private lateinit var hapticsManager: HapticsManager
+    private lateinit var webViewHealth: WebViewHealthInfo
+    private lateinit var bridgeHost: AndroidBridgeHost
 
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermission: PermissionRequest? = null
     private var pendingInstallApk: File? = null
-    private var loadedOrigin: String = ""
+    private var pendingJsQrResponder: BridgeResponder? = null
+    private var pendingForceTokenOrigin: String? = null
+    private val injectedTokenOrigins = mutableSetOf<String>()
 
-    private val prefs by lazy { getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+    private var loadedOrigin: String = ""
+    private var activeLocalOrigin: String = ""
+    private var pendingPeerRouteHash: String? = null
+
     private val ioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "diceframe-ui-io").apply { isDaemon = true }
     }
@@ -80,6 +93,36 @@ class MainActivity : AppCompatActivity() {
         if (callback == null) return@registerForActivityResult
         val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
         callback.onReceiveValue(uris)
+    }
+
+    private val qrScanLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val jsResponder = pendingJsQrResponder
+        pendingJsQrResponder = null
+
+        val raw = if (result.resultCode == Activity.RESULT_OK) {
+            result.data?.getStringExtra(QrScanActivity.EXTRA_RESULT_RAW).orEmpty().trim()
+        } else {
+            ""
+        }
+        val fromAlbum = result.data?.getBooleanExtra(QrScanActivity.EXTRA_RESULT_FROM_ALBUM, false) ?: false
+
+        if (jsResponder != null) {
+            val parsed = if (raw.isNotEmpty()) QrLinkParser.parse(raw) else null
+            val payload = JSONObject().apply {
+                put("cancelled", raw.isEmpty())
+                put("raw", raw)
+                put("from_album", fromAlbum)
+                put("parsed_type", parsedTypeName(parsed))
+            }
+            jsResponder.ok(payload)
+            return@registerForActivityResult
+        }
+
+        if (raw.isNotEmpty()) {
+            handleScannedOrDeepLinkPayload(raw)
+        }
     }
 
     private val audioPermLauncher = registerForActivityResult(
@@ -97,7 +140,7 @@ class MainActivity : AppCompatActivity() {
     ) { /* optional */ }
 
     private val stateListener: (ServerSnapshot) -> Unit = { snap ->
-        if (!isRemoteMode()) {
+        if (!hostPrefs.isRemoteMode) {
             renderLocalSnapshot(snap)
         }
     }
@@ -111,22 +154,38 @@ class MainActivity : AppCompatActivity() {
             isAppearanceLightNavigationBars = false
         }
 
+        hostPrefs = HostPrefs(this)
+        hapticsManager = HapticsManager(this, hostPrefs)
+        webViewHealth = WebViewHealthChecker.inspect(this)
+
         buildLayout()
         applySystemBarInsets()
         configureWebView()
         setupBackNavigation()
         requestOptionalNotificationPermission()
+        maybeWarnOutdatedWebView()
 
-        if (isRemoteMode()) {
-            openRemoteServer(getRemoteUrl())
+        if (hostPrefs.isRemoteMode) {
+            openRemoteServer(hostPrefs.remoteUrl)
         } else {
             ServerStateBus.subscribe(stateListener)
             DiceFrameService.start(this)
+        }
+
+        handleIncomingIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (!bridgeHost.onNewIntent(intent)) {
+            handleIncomingIntent(intent)
         }
     }
 
     override fun onResume() {
         super.onResume()
+        bridgeHost.onResume()
         val pendingApk = pendingInstallApk
         if (pendingApk != null && pendingApk.isFile && AppUpdater.canRequestInstallPackages(this)) {
             pendingInstallApk = null
@@ -134,12 +193,28 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPause() {
+        bridgeHost.onPause()
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        bridgeHost.onDestroy()
         ServerStateBus.unsubscribe(stateListener)
         ioExecutor.shutdownNow()
         webView.destroy()
         super.onDestroy()
     }
+
+    // --- CoreHostActions ---
+
+    override fun onCheckApkUpdate() = checkForApkUpdate()
+
+    override fun onOpenHostMenu() = showHostOptionsDialog()
+
+    override fun onResetUiBundle() = confirmResetUiBundle()
+
+    // --- Layout & WebView Setup ---
 
     private fun buildLayout() {
         rootContainer = FrameLayout(this).apply {
@@ -223,15 +298,21 @@ class MainActivity : AppCompatActivity() {
         }
         buttonRow.addView(retryButton)
 
+        scanButton = Button(this).apply {
+            text = "扫一扫"
+            setOnClickListener { launchQrScanner() }
+        }
+        buttonRow.addView(scanButton)
+
         remoteButton = Button(this).apply {
-            text = "连接远程服务器"
+            text = "远程服务器"
             setOnClickListener { showHostOptionsDialog() }
         }
         buttonRow.addView(remoteButton)
         overlayView.addView(buttonRow)
         rootContainer.addView(overlayView)
 
-        // Compact draggable pill to access engine menu without blocking top/bottom UI bars
+        // Compact draggable pill to access host menu without blocking top/bottom UI bars
         floatingMenuButton = TextView(this).apply {
             text = "DF"
             textSize = 11f
@@ -250,7 +331,10 @@ class MainActivity : AppCompatActivity() {
             ).apply {
                 marginEnd = dp(8)
             }
-            installDraggableClick(this) { showHostOptionsDialog() }
+            installDraggableClick(this) {
+                hapticsManager.playEvent("select")
+                showHostOptionsDialog()
+            }
         }
         rootContainer.addView(floatingMenuButton)
 
@@ -332,12 +416,40 @@ class MainActivity : AppCompatActivity() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
-        // Stable JSBridge contract for future frontend-v3 direct integration (window.__DF_ANDROID__)
-        webView.addJavascriptInterface(AndroidHostBridge(), "__DF_ANDROID__")
+        bridgeHost = AndroidBridgeHost(
+            activity = this,
+            webView = webView,
+            prefs = hostPrefs,
+            currentModeProvider = { if (hostPrefs.isRemoteMode) "remote" else "local" },
+        )
+        CapabilityCatalog.registerAll(
+            registry = bridgeHost.registry,
+            deps = CapabilityDependencies(
+                prefs = hostPrefs,
+                haptics = hapticsManager,
+                webViewHealth = webViewHealth,
+                hostActions = this,
+                openWebViewStore = {
+                    WebViewHealthChecker.openWebViewStorePage(this, webViewHealth.packageName)
+                },
+                launchQrScan = { title, hint, responder ->
+                    if (pendingJsQrResponder != null) {
+                        responder.error("QR scanner already active")
+                    } else {
+                        pendingJsQrResponder = responder
+                        launchQrScanner(title, hint)
+                    }
+                },
+            ),
+        )
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val uri = request?.url ?: return false
+                if (uri.scheme.equals("diceframe", ignoreCase = true)) {
+                    handleScannedOrDeepLinkPayload(uri.toString())
+                    return true
+                }
                 val targetHost = uri.host.orEmpty()
                 val currentHost = runCatching { Uri.parse(loadedOrigin).host.orEmpty() }.getOrDefault("")
                 val isSameHost = targetHost == currentHost || targetHost == "127.0.0.1" || targetHost == "localhost"
@@ -346,6 +458,13 @@ class MainActivity : AppCompatActivity() {
                 }
                 runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
                 return true
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (hostPrefs.isRemoteMode && !url.isNullOrBlank()) {
+                    maybeInjectPairedTokenForRemoteOrigin(url)
+                }
             }
         }
 
@@ -425,6 +544,8 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    // --- Local & Remote Mode Lifecycle ---
+
     private fun renderLocalSnapshot(snap: ServerSnapshot) {
         when (snap.phase) {
             ServerPhase.STOPPED, ServerPhase.EXTRACTING, ServerPhase.STARTING -> {
@@ -438,6 +559,19 @@ class MainActivity : AppCompatActivity() {
             ServerPhase.READY -> {
                 overlayView.visibility = View.GONE
                 webView.visibility = View.VISIBLE
+                activeLocalOrigin = OriginGuard.normalizeOrigin(snap.url).orEmpty()
+                bridgeHost.updateAllowedOrigins(
+                    OriginGuard.buildAllowedOrigins(localOrigin = activeLocalOrigin, remoteUrl = null)
+                )
+
+                val peerHash = pendingPeerRouteHash
+                if (peerHash != null && activeLocalOrigin.isNotEmpty()) {
+                    pendingPeerRouteHash = null
+                    loadedOrigin = snap.url
+                    webView.loadUrl("${snap.url.trimEnd('/')}/$peerHash")
+                    return
+                }
+
                 if (loadedOrigin != snap.url) {
                     loadedOrigin = snap.url
                     val target = snap.bootstrapUrl.ifBlank { snap.url }
@@ -456,10 +590,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun openRemoteServer(url: String) {
+    private fun openRemoteServer(url: String, forceInjectToken: Boolean = false) {
         val clean = url.trim().trimEnd('/')
-        if (!clean.startsWith("http://") && !clean.startsWith("https://")) {
-            prefs.edit().putBoolean(KEY_REMOTE_MODE, false).apply()
+        val origin = OriginGuard.normalizeOrigin(clean)
+        if (origin == null) {
+            hostPrefs.isRemoteMode = false
             ServerStateBus.subscribe(stateListener)
             DiceFrameService.start(this)
             return
@@ -468,20 +603,206 @@ class MainActivity : AppCompatActivity() {
         DiceFrameService.stop(this)
         overlayView.visibility = View.GONE
         webView.visibility = View.VISIBLE
-        loadedOrigin = clean
+        loadedOrigin = origin
+        if (forceInjectToken) {
+            pendingForceTokenOrigin = origin
+            injectedTokenOrigins.remove(origin)
+        }
+        bridgeHost.updateAllowedOrigins(
+            OriginGuard.buildAllowedOrigins(localOrigin = null, remoteUrl = origin)
+        )
         webView.loadUrl(clean)
     }
 
+    private fun maybeInjectPairedTokenForRemoteOrigin(currentUrl: String) {
+        val origin = OriginGuard.normalizeOrigin(currentUrl) ?: return
+        val expectedRemoteOrigin = OriginGuard.normalizeOrigin(loadedOrigin) ?: return
+        if (origin != expectedRemoteOrigin) return
+        val token = hostPrefs.getPairedTokenForUrl(origin) ?: return
+
+        val force = pendingForceTokenOrigin == origin
+        if (!force && injectedTokenOrigins.contains(origin)) return
+        pendingForceTokenOrigin = null
+        injectedTokenOrigins.add(origin)
+
+        val tokenLit = JSONObject.quote(token)
+        val js = if (force) {
+            "(function(){try{var k='trpg_access_token';if(localStorage.getItem(k)!==$tokenLit){localStorage.setItem(k,$tokenLit);location.reload();}}catch(e){}})();"
+        } else {
+            "(function(){try{var k='trpg_access_token';if(!localStorage.getItem(k)){localStorage.setItem(k,$tokenLit);location.reload();}}catch(e){}})();"
+        }
+        webView.evaluateJavascript(js, null)
+    }
+
+    // --- QR Scanning, Deep Links & Device Pairing ---
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme.equals("diceframe", ignoreCase = true)) {
+            handleScannedOrDeepLinkPayload(data.toString())
+        }
+    }
+
+    private fun launchQrScanner(title: String? = null, hint: String? = null) {
+        val intent = Intent(this, QrScanActivity::class.java).apply {
+            if (!title.isNullOrBlank()) putExtra(QrScanActivity.EXTRA_TITLE, title)
+            if (!hint.isNullOrBlank()) putExtra(QrScanActivity.EXTRA_HINT, hint)
+        }
+        qrScanLauncher.launch(intent)
+    }
+
+    private fun handleScannedOrDeepLinkPayload(raw: String) {
+        when (val parsed = QrLinkParser.parse(raw)) {
+            is ParsedQrTarget.PairDevice -> confirmAndClaimPairing(parsed)
+            is ParsedQrTarget.JoinRemoteGame -> confirmOpenRemoteJoin(parsed)
+            is ParsedQrTarget.PeerRoom -> openPeerRoomOnLocalEngine(parsed)
+            is ParsedQrTarget.RemoteServer -> confirmSwitchRemoteServer(parsed)
+            is ParsedQrTarget.Unknown -> showUnknownQrDialog(raw)
+        }
+    }
+
+    private fun confirmAndClaimPairing(target: ParsedQrTarget.PairDevice) {
+        val progress = AlertDialog.Builder(this)
+            .setTitle("正在配对设备")
+            .setMessage("正在连接 ${target.baseUrl} 验证一次性配对码…")
+            .setCancelable(false)
+            .show()
+
+        val installId = hostPrefs.getOrCreateInstallId()
+        ioExecutor.execute {
+            val result = PairingClient.claim(
+                baseUrl = target.baseUrl,
+                code = target.code,
+                installId = installId,
+            )
+            runOnUiThread {
+                progress.dismiss()
+                result.onFailure { err ->
+                    hapticsManager.playEvent("check-fail")
+                    AlertDialog.Builder(this)
+                        .setTitle("扫码配对失败")
+                        .setMessage("目标服务器：${target.baseUrl}\n\n原因：${err.message ?: "未知错误"}")
+                        .setPositiveButton("重新扫码") { _, _ -> launchQrScanner() }
+                        .setNegativeButton("关闭", null)
+                        .show()
+                }.onSuccess { outcome ->
+                    hapticsManager.playEvent("check-pass")
+                    hostPrefs.savePairedNode(
+                        baseUrl = outcome.baseUrl,
+                        deviceToken = outcome.deviceToken,
+                        label = outcome.origin,
+                    )
+                    val note = buildString {
+                        append("已成功获取设备令牌并绑定到：\n${outcome.baseUrl}\n")
+                        if (outcome.replacedDeviceId.isNotBlank()) {
+                            append("\n已自动替换该设备的旧配对记录。")
+                        }
+                        if (outcome.installIdFallbackUsed) {
+                            append("\n（检测到旧版服务端，已兼容完成配对。）")
+                        }
+                        append("\n\n你可以立即切换连入该服务器游玩，或仅保存为配对节点留在本机引擎。")
+                    }
+                    AlertDialog.Builder(this)
+                        .setTitle("配对成功")
+                        .setMessage(note)
+                        .setPositiveButton("立即连接游玩") { _, _ ->
+                            hostPrefs.isRemoteMode = true
+                            hostPrefs.remoteUrl = outcome.baseUrl
+                            openRemoteServer(outcome.baseUrl, forceInjectToken = true)
+                        }
+                        .setNegativeButton("仅保存节点（留在本机）") { _, _ ->
+                            Toast.makeText(this, "已保存配对节点：${outcome.origin}", Toast.LENGTH_SHORT).show()
+                        }
+                        .show()
+                }
+            }
+        }
+    }
+
+    private fun confirmOpenRemoteJoin(target: ParsedQrTarget.JoinRemoteGame) {
+        val desc = buildString {
+            append("识别到联机邀请链接：\n${target.baseUrl}")
+            if (target.gameKey.isNotBlank()) append("\n房间：${target.gameKey}")
+            if (target.hasSeatToken) append("\n包含专属席位接管凭证")
+            append("\n\n是否切换到该远程服务器并进入入座页面？")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("加入远程对局")
+            .setMessage(desc)
+            .setPositiveButton("立即进入") { _, _ ->
+                hostPrefs.isRemoteMode = true
+                hostPrefs.remoteUrl = target.baseUrl
+                openRemoteServer(target.fullUrl)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun openPeerRoomOnLocalEngine(target: ParsedQrTarget.PeerRoom) {
+        Toast.makeText(this, "检测到 P2P 房间码，正在通过本机全量引擎打开…", Toast.LENGTH_SHORT).show()
+        pendingPeerRouteHash = target.routeHash
+        if (hostPrefs.isRemoteMode) {
+            hostPrefs.isRemoteMode = false
+            loadedOrigin = ""
+            ServerStateBus.subscribe(stateListener)
+            DiceFrameService.start(this)
+        } else if (activeLocalOrigin.isNotEmpty()) {
+            pendingPeerRouteHash = null
+            webView.loadUrl("$activeLocalOrigin/${target.routeHash}")
+        }
+    }
+
+    private fun confirmSwitchRemoteServer(target: ParsedQrTarget.RemoteServer) {
+        AlertDialog.Builder(this)
+            .setTitle("连接到服务器")
+            .setMessage("识别到地址：\n${target.fullUrl}\n\n是否以远程模式打开？")
+            .setPositiveButton("连接") { _, _ ->
+                hostPrefs.isRemoteMode = true
+                hostPrefs.remoteUrl = target.baseUrl
+                openRemoteServer(target.fullUrl)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showUnknownQrDialog(raw: String) {
+        AlertDialog.Builder(this)
+            .setTitle("未识别为 DiceFrame 链接")
+            .setMessage(raw)
+            .setPositiveButton("复制内容") { _, _ ->
+                val cm = getSystemService(ClipboardManager::class.java)
+                cm.setPrimaryClip(ClipData.newPlainText("diceframe-qr", raw))
+                Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun parsedTypeName(parsed: ParsedQrTarget?): String = when (parsed) {
+        is ParsedQrTarget.PairDevice -> "pair_device"
+        is ParsedQrTarget.JoinRemoteGame -> "join_remote_game"
+        is ParsedQrTarget.PeerRoom -> "peer_room"
+        is ParsedQrTarget.RemoteServer -> "remote_server"
+        is ParsedQrTarget.Unknown -> "unknown"
+        null -> "none"
+    }
+
+    // --- Host Options, HD Haptics Preview & WebView Diagnostics ---
+
     private fun showHostOptionsDialog() {
-        val modeLabel = if (isRemoteMode()) {
-            "远程模式 (${getRemoteUrl()})"
+        val modeLabel = if (hostPrefs.isRemoteMode) {
+            "远程模式 (${hostPrefs.remoteUrl})"
         } else {
             "本机全量引擎 v${BuildConfig.VERSION_NAME}"
         }
         val items = arrayOf(
+            "扫一扫（配对 / 加入对局）",
+            "触觉反馈（HD 震动试震与开关）",
             "检查 App 更新（覆盖升级）",
             "切换到本机全量引擎",
             "连接到远程 DiceFrame 服务器…",
+            "管理已配对服务器",
+            "WebView 内核与宿主信息",
             "重置回内置前端（清除热更与缓存）",
             "重新加载当前页面",
             "重启本机引擎",
@@ -491,25 +812,157 @@ class MainActivity : AppCompatActivity() {
             .setTitle(modeLabel)
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> checkForApkUpdate()
-                    1 -> {
-                        prefs.edit().putBoolean(KEY_REMOTE_MODE, false).apply()
+                    0 -> launchQrScanner()
+                    1 -> showHapticsTestDialog()
+                    2 -> checkForApkUpdate()
+                    3 -> {
+                        hostPrefs.isRemoteMode = false
                         loadedOrigin = ""
                         ServerStateBus.subscribe(stateListener)
                         DiceFrameService.start(this)
                     }
-                    2 -> promptRemoteUrlDialog()
-                    3 -> confirmResetUiBundle()
-                    4 -> webView.reload()
-                    5 -> {
-                        prefs.edit().putBoolean(KEY_REMOTE_MODE, false).apply()
+                    4 -> promptRemoteUrlDialog()
+                    5 -> showPairedNodesDialog()
+                    6 -> showWebViewHealthDialog()
+                    7 -> confirmResetUiBundle()
+                    8 -> webView.reload()
+                    9 -> {
+                        hostPrefs.isRemoteMode = false
                         loadedOrigin = ""
                         ServerStateBus.subscribe(stateListener)
                         DiceFrameService.restart(this)
                     }
-                    6 -> showPythonLogsDialog()
+                    10 -> showPythonLogsDialog()
                 }
             }
+            .show()
+    }
+
+    private fun showHapticsTestDialog() {
+        val tierLabel = when (hapticsManager.tier) {
+            HapticsTier.HD_PRIMITIVES -> "Tier 1 · HD 硬件原语（线性马达）"
+            HapticsTier.AMPLITUDE_WAVEFORM -> "Tier 2 · 振幅渐变波形"
+            HapticsTier.BASIC_DURATION -> "Tier 3 · 基础时长节奏"
+            HapticsTier.NONE -> "当前设备无可用振动器"
+        }
+        val toggleLabel = if (hapticsManager.isEnabled) "当前状态：已开启（点击关闭）" else "当前状态：已关闭（点击开启）"
+        val entries = mutableListOf(toggleLabel)
+        entries.addAll(HapticsManager.PREVIEW_CATALOG.map { "试震 · ${it.label}" })
+
+        AlertDialog.Builder(this)
+            .setTitle("触觉反馈 · $tierLabel")
+            .setItems(entries.toTypedArray()) { _, idx ->
+                if (idx == 0) {
+                    val next = !hapticsManager.isEnabled
+                    hapticsManager.setEnabled(next)
+                    if (next) hapticsManager.playEvent("submit", force = true)
+                    Toast.makeText(this, if (next) "已开启触觉反馈" else "已关闭触觉反馈", Toast.LENGTH_SHORT).show()
+                } else {
+                    val item = HapticsManager.PREVIEW_CATALOG[idx - 1]
+                    val ok = hapticsManager.playEvent(item.id, force = true)
+                    if (!ok) {
+                        Toast.makeText(this, "当前设备无法触发震动", Toast.LENGTH_SHORT).show()
+                    }
+                    // Re-open so user can rapidly compare multiple rumble patterns
+                    showHapticsTestDialog()
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun showPairedNodesDialog() {
+        val nodes = hostPrefs.listPairedNodes()
+        if (nodes.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("已配对服务器")
+                .setMessage("暂无已配对的 DiceFrame 服务器。\n\n可在 PC/服务端设置页生成配对二维码后点击「扫一扫」完成免密配对。")
+                .setPositiveButton("去扫一扫") { _, _ -> launchQrScanner() }
+                .setNegativeButton("关闭", null)
+                .show()
+            return
+        }
+        val labels = nodes.map { it.baseUrl }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("已配对服务器（点击操作）")
+            .setItems(labels) { _, which ->
+                val node = nodes[which]
+                AlertDialog.Builder(this)
+                    .setTitle(node.baseUrl)
+                    .setItems(arrayOf("连接此服务器游玩", "移除此配对记录")) { _, action ->
+                        when (action) {
+                            0 -> {
+                                hostPrefs.isRemoteMode = true
+                                hostPrefs.remoteUrl = node.baseUrl
+                                openRemoteServer(node.baseUrl, forceInjectToken = true)
+                            }
+                            1 -> {
+                                hostPrefs.removePairedNode(node.origin)
+                                Toast.makeText(this, "已移除 ${node.origin}", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                    .show()
+            }
+            .setPositiveButton("新增扫码配对") { _, _ -> launchQrScanner() }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun maybeWarnOutdatedWebView() {
+        if (webViewHealth.status != WebViewHealthStatus.OUTDATED) return
+        val marker = "${webViewHealth.packageName}:${webViewHealth.versionName}"
+        if (marker.isNotBlank() && hostPrefs.lastWarnedWebViewVersion == marker) return
+        hostPrefs.lastWarnedWebViewVersion = marker
+
+        AlertDialog.Builder(this)
+            .setTitle("检测到系统 WebView 内核较旧")
+            .setMessage(
+                "当前系统 WebView 版本为 ${webViewHealth.versionName.ifBlank { "未知" }}（Chromium ${webViewHealth.chromeMajor}）。\n\n" +
+                    "低于 Chromium 111 时，部分现代界面样式（Tailwind v4 配色/边框）可能显示异常。\n" +
+                    "建议前往应用商店更新「Android System WebView / 系统 WebView」以获得最佳体验。"
+            )
+            .setPositiveButton("前往商店更新") { _, _ ->
+                if (!WebViewHealthChecker.openWebViewStorePage(this, webViewHealth.packageName)) {
+                    Toast.makeText(this, "未能自动打开应用商店，请在商店搜索 WebView 更新", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("先继续使用", null)
+            .show()
+    }
+
+    private fun showWebViewHealthDialog() {
+        val statusText = when (webViewHealth.status) {
+            WebViewHealthStatus.OPTIMAL -> "优秀（原生支持 ES2024 & Tailwind v4）"
+            WebViewHealthStatus.POLYFILL -> "良好（已启用 ES2024 Polyfill 兼容层）"
+            WebViewHealthStatus.OUTDATED -> "偏旧（建议升级至 Chromium 111+）"
+            WebViewHealthStatus.UNKNOWN -> "未知"
+        }
+        val info = bridgeHost.buildHostInfoJson()
+        val msg = buildString {
+            append("App 版本：${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})\n")
+            append("内置核心：v${BuildConfig.CORE_VERSION}\n")
+            append("桥接通道：${info.optString("transport")} (active=${info.optBoolean("bridge_active")})\n")
+            append("设备标识：${hostPrefs.getOrCreateInstallId()}\n\n")
+            append("WebView 包名：${webViewHealth.packageName.ifBlank { "(未知)" }}\n")
+            append("WebView 版本：${webViewHealth.versionName.ifBlank { "(未知)" }}\n")
+            append("Chromium 主版本：${if (webViewHealth.chromeMajor > 0) webViewHealth.chromeMajor else "未知"}\n")
+            append("健康评级：$statusText\n\n")
+            append("震动档位：${hapticsManager.tier.wireValue}\n")
+            append("已启用能力：${info.optJSONArray("capabilities")}")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("宿主与 WebView 诊断")
+            .setMessage(msg)
+            .setPositiveButton("更新系统 WebView") { _, _ ->
+                WebViewHealthChecker.openWebViewStorePage(this, webViewHealth.packageName)
+            }
+            .setNeutralButton("复制信息") { _, _ ->
+                val cm = getSystemService(ClipboardManager::class.java)
+                cm.setPrimaryClip(ClipData.newPlainText("diceframe-host-info", msg))
+                Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("关闭", null)
             .show()
     }
 
@@ -618,7 +1071,7 @@ class MainActivity : AppCompatActivity() {
                 DiceFrameService.resetUiBundle(this)
                 webView.clearCache(true)
                 loadedOrigin = ""
-                if (isRemoteMode()) {
+                if (hostPrefs.isRemoteMode) {
                     webView.reload()
                 } else {
                     DiceFrameService.restart(this)
@@ -631,8 +1084,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun promptRemoteUrlDialog() {
         val input = EditText(this).apply {
-            hint = "例如 http://192.168.1.10:8080 或 https://your-host"
-            setText(getRemoteUrl())
+            hint = "例如 http://192.168.1.10:18000 或 https://your-host"
+            setText(hostPrefs.remoteUrl)
             setSingleLine(true)
         }
         AlertDialog.Builder(this)
@@ -640,13 +1093,16 @@ class MainActivity : AppCompatActivity() {
             .setView(input)
             .setPositiveButton("连接") { _, _ ->
                 val raw = input.text.toString().trim()
-                val normalized = if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "http://$raw"
-                prefs.edit()
-                    .putBoolean(KEY_REMOTE_MODE, true)
-                    .putString(KEY_REMOTE_URL, normalized)
-                    .apply()
+                val normalized = OriginGuard.normalizeBaseUrl(raw)
+                if (normalized == null) {
+                    Toast.makeText(this, "请输入有效的 http:// 或 https:// 服务器地址", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                hostPrefs.isRemoteMode = true
+                hostPrefs.remoteUrl = normalized
                 openRemoteServer(normalized)
             }
+            .setNeutralButton("扫码配对") { _, _ -> launchQrScanner() }
             .setNegativeButton("取消", null)
             .show()
     }
@@ -686,46 +1142,5 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun isRemoteMode(): Boolean = prefs.getBoolean(KEY_REMOTE_MODE, false)
-
-    private fun getRemoteUrl(): String = prefs.getString(KEY_REMOTE_URL, "") ?: ""
-
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
-    private inner class AndroidHostBridge {
-        @JavascriptInterface
-        fun getHostInfo(): String {
-            return JSONObject().apply {
-                put("platform", "android")
-                put("platform_channel", "android-apk")
-                put("application_id", BuildConfig.APPLICATION_ID)
-                put("version_code", BuildConfig.VERSION_CODE)
-                put("version_name", BuildConfig.VERSION_NAME)
-                put("core_version", BuildConfig.CORE_VERSION)
-                put("update_repo", BuildConfig.UPDATE_REPO)
-                put("allow_ui_hot_update", BuildConfig.ALLOW_UI_HOT_UPDATE)
-            }.toString()
-        }
-
-        @JavascriptInterface
-        fun checkApkUpdate() {
-            runOnUiThread { checkForApkUpdate() }
-        }
-
-        @JavascriptInterface
-        fun openHostMenu() {
-            runOnUiThread { showHostOptionsDialog() }
-        }
-
-        @JavascriptInterface
-        fun resetUiBundle() {
-            runOnUiThread { confirmResetUiBundle() }
-        }
-    }
-
-    companion object {
-        private const val PREFS_NAME = "diceframe_android_prefs"
-        private const val KEY_REMOTE_MODE = "remote_mode"
-        private const val KEY_REMOTE_URL = "remote_url"
-    }
 }
