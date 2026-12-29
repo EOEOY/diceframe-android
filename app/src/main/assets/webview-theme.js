@@ -6,29 +6,82 @@
     const root = document.documentElement;
     if (!document.body) return;
 
-    // Normalize CSS colors (including wide-gamut skin tokens) to sRGB for Android.
+    // Normalize CSS colors (including wide-gamut & translucent skin tokens) to opaque sRGB.
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 1;
     const context = canvas.getContext('2d', { willReadFrequently: true });
     if (!context) return;
 
     let frame = 0;
-    let lastColor;
+    let lastSignature = '';
+
+    function toRgbHex(cssColor, backdropHex) {
+      if (!cssColor) return null;
+      context.clearRect(0, 0, 1, 1);
+      // Probe raw alpha first so transparent/unset tokens are rejected instead of falling back to backdrop.
+      context.fillStyle = 'rgba(0, 0, 0, 0)';
+      context.fillStyle = cssColor;
+      context.fillRect(0, 0, 1, 1);
+      const probe = context.getImageData(0, 0, 1, 1).data;
+      if (!probe[3]) return null;
+
+      if (backdropHex && probe[3] < 255) {
+        context.clearRect(0, 0, 1, 1);
+        context.fillStyle = backdropHex;
+        context.fillRect(0, 0, 1, 1);
+        context.fillStyle = cssColor;
+        context.fillRect(0, 0, 1, 1);
+      }
+      const [red, green, blue] = context.getImageData(0, 0, 1, 1).data;
+      return {
+        hex: '#' + [red, green, blue].map((v) => v.toString(16).padStart(2, '0')).join(''),
+        red,
+        green,
+        blue,
+      };
+    }
+
+    function readTokenHex(styles, names, backdropHex) {
+      for (let i = 0; i < names.length; i += 1) {
+        const raw = styles.getPropertyValue(names[i]).trim();
+        const parsed = toRgbHex(raw, backdropHex);
+        if (parsed) return parsed.hex;
+      }
+      return '';
+    }
 
     function sync() {
-      const canvasColor = getComputedStyle(root).getPropertyValue('--bg-canvas').trim();
-      context.clearRect(0, 0, 1, 1);
-      context.fillStyle = 'transparent';
-      context.fillStyle = canvasColor || getComputedStyle(document.body).backgroundColor;
-      context.fillRect(0, 0, 1, 1);
-      const [red, green, blue, alpha] = context.getImageData(0, 0, 1, 1).data;
-      if (!alpha) return;
-      const bgHex = '#' + [red, green, blue].map((value) => value.toString(16).padStart(2, '0')).join('');
-      if (bgHex === lastColor) return;
+      const styles = getComputedStyle(root);
+      const canvasColor = styles.getPropertyValue('--bg-canvas').trim();
+      const bg = toRgbHex(canvasColor, null) || toRgbHex(getComputedStyle(document.body).backgroundColor, null);
+      if (!bg) return;
 
-      const isLight = (0.299 * red + 0.587 * green + 0.114 * blue) / 255 > 0.55;
-      bridge.postMessage(JSON.stringify({ method: 'syncSystemBars', params: { bgHex, isLight } }));
-      lastColor = bgHex;
+      const isLight = (0.299 * bg.red + 0.587 * bg.green + 0.114 * bg.blue) / 255 > 0.55;
+      const surfaceHex = readTokenHex(styles, ['--bg-surface-1', '--bg-elevated'], bg.hex);
+      const cardBackdrop = surfaceHex || bg.hex;
+      const cardHex = readTokenHex(styles, ['--bg-surface-2', '--bg-surface-1'], cardBackdrop);
+      const accentHex = readTokenHex(styles, ['--accent-strong', '--accent'], cardBackdrop);
+      const textHex = readTokenHex(styles, ['--text-primary'], cardBackdrop);
+      const borderHex = readTokenHex(styles, ['--border-subtle', '--border-default'], cardBackdrop);
+
+      const signature = [bg.hex, isLight ? '1' : '0', surfaceHex, cardHex, accentHex, textHex, borderHex].join('|');
+      if (signature === lastSignature) return;
+
+      bridge.postMessage(
+        JSON.stringify({
+          method: 'syncSystemBars',
+          params: {
+            bgHex: bg.hex,
+            isLight,
+            surfaceHex,
+            cardHex,
+            accentHex,
+            textHex,
+            borderHex,
+          },
+        }),
+      );
+      lastSignature = signature;
     }
 
     function schedule() {

@@ -77,7 +77,9 @@ flowchart TB
 | `NativeFileExporter.kt` | Base64 与本地 HTTP 下载导出到 `Download/DiceFrame/` 并触发分享 | 稳定 |
 | `AppUpdater.kt` | 多镜像获取 `android-manifest.json`、流式下载并强制 SHA-256 校验、调起安装器 | 稳定 |
 | `HostStrings.kt` | 五语（`zh-CN`/`en`/`ja`/`de`/`ru`）运行时字典，持久化并跟随 WebView 实时切换 | 稳定（受 `check_i18n.py` 门禁约束） |
-| `DfSheetDialog.kt` | 原生底部抽屉、确认弹窗、进度条与日志弹窗构建器。全部原生弹层与二级页面共用当前 WebView 的明暗配色；控制中心按「连接与联机 / 设备与内容 / 系统与维护」分组，二级页返回时回到控制中心 | 存量较大 UI 文件（避免继续混入业务逻辑） |
+| `DfSheetDialog.kt` | 原生底部抽屉、确认弹窗、进度条与日志弹窗对外门面；控制中心按「连接与联机 / 设备与内容 / 系统与维护」分组，二级页返回时回到控制中心 | 瘦门面（组合委托至 `SheetUiKit` / `SheetThemePalette`） |
+| `SheetUiKit.kt` | 基于已有 `BottomSheetDialog` 与 `RippleDrawable` 的原生手势抽屉、系统栏安全区、卡片与按钮原语 | 稳定内部原语 |
+| `SheetThemePalette.kt` | 纯 Kotlin 动态主题色板解析器，将 WebView 上报的 6 套皮肤 CSS token 派生为宿主弹层与悬浮球配色 | 稳定（含 JVM 单元测试） |
 
 ### Python 运行时与构建脚本
 
@@ -114,7 +116,7 @@ flowchart TB
 | `ShakeDiceCapability` | 摇一摇掷骰传感器状态机（`ShakeDiceDetector`） |
 | `NfcCapability` | NFC 物理标签读写与 HCE 碰一碰传卡（`NfcController` + `NfcProtocol` + `DiceFrameHceService`） |
 
-`webview-theme.js` 通过宿主现有的来源白名单注入本机与远程 WebView 页面，读取页面的 `--bg-canvas` 并调用 `syncSystemBars`。系统栏、悬浮按钮、控制中心以及由控制中心打开的全部二级原生弹层（操作列表、表单、确认框、进度框、文本/日志查看器）共用该明暗状态；控制中心打开二级弹层时保持自身存活，返回或关闭二级弹层即回到控制中心。
+`webview-theme.js` 通过宿主现有的来源白名单注入本机与远程 WebView 页面，读取页面的 `--bg-canvas` 及皮肤语义 token（`--bg-surface-1` / `--bg-surface-2` / `--accent-strong` / `--text-primary` / `--border-subtle`）并调用 `syncSystemBars`（完全向后兼容仅传 `bgHex` + `isLight`）。系统栏、悬浮按钮、基于 `BottomSheetDialog` 的可拖拽控制中心以及全部二级原生弹层共用该实时皮肤配色；控制中心打开二级弹层时保持自身存活，返回或关闭二级弹层即回到控制中心。
 
 ### 4.2 Chaquopy Kotlin → Python 入口 (`android_server.py`)
 
