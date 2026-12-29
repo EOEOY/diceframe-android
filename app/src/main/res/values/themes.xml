@@ -5,4 +5,16 @@
         <item name="android:navigationBarColor">#FF120F0C</item>
         <item name="android:windowBackground">#FF120F0C</item>
     </style>
+
+    <style name="Theme.DiceFrame.BottomSheet" parent="Theme.Material3.DayNight.BottomSheetDialog">
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="bottomSheetStyle">@style/Widget.DiceFrame.BottomSheetModal</item>
+    </style>
+
+    <style name="Widget.DiceFrame.BottomSheetModal" parent="Widget.Material3.BottomSheet.Modal">
+        <item name="android:background">@android:color/transparent</item>
+        <item name="backgroundTint">@android:color/transparent</item>
+    </style>
 </resources>

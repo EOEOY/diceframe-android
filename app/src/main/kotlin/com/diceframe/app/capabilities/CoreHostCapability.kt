@@ -4,6 +4,7 @@ import com.diceframe.app.BridgeResponder
 import com.diceframe.app.HostPrefs
 import com.diceframe.app.NativeCapabilityModule
 import com.diceframe.app.NativeModuleHost
+import com.diceframe.app.PageThemeSnapshot
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -15,6 +16,9 @@ interface CoreHostActions {
     fun onOpenHandoffSync()
     fun onSaveBase64File(filename: String, mimeType: String, base64Data: String)
     fun onSyncSystemBars(bgHex: String, isLight: Boolean)
+    fun onSyncPageTheme(theme: PageThemeSnapshot) {
+        onSyncSystemBars(theme.bgHex, theme.isLight)
+    }
     fun onSyncLocale(locale: String)
 }
 
@@ -110,7 +114,16 @@ class CoreHostCapability(
                 val bgHex = params.optString("bgHex", "").trim()
                 val isLight = params.optBoolean("isLight", false)
                 if (bgHex.isNotEmpty()) {
-                    runOnUi { actions.onSyncSystemBars(bgHex, isLight) }
+                    val snapshot = PageThemeSnapshot(
+                        bgHex = bgHex,
+                        isLight = isLight,
+                        surfaceHex = params.optString("surfaceHex", "").trim(),
+                        cardHex = params.optString("cardHex", "").trim(),
+                        accentHex = params.optString("accentHex", "").trim(),
+                        textHex = params.optString("textHex", "").trim(),
+                        borderHex = params.optString("borderHex", "").trim(),
+                    )
+                    runOnUi { actions.onSyncPageTheme(snapshot) }
                 }
                 responder.ok(JSONObject().put("applied", bgHex.isNotEmpty()))
             }

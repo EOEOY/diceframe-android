@@ -33,6 +33,7 @@ class CoreHostCapabilityTest {
         var handoffCount = 0
         var exported: Triple<String, String, String>? = null
         var bars: Pair<String, Boolean>? = null
+        var syncedTheme: PageThemeSnapshot? = null
         var syncedLocale = ""
         var removedOrigin = ""
 
@@ -47,6 +48,10 @@ class CoreHostCapabilityTest {
             }
             override fun onSyncSystemBars(bgHex: String, isLight: Boolean) {
                 bars = bgHex to isLight
+            }
+            override fun onSyncPageTheme(theme: PageThemeSnapshot) {
+                syncedTheme = theme
+                bars = theme.bgHex to theme.isLight
             }
             override fun onSyncLocale(locale: String) {
                 syncedLocale = locale
@@ -104,6 +109,21 @@ class CoreHostCapabilityTest {
         val r7 = RecordingResponder()
         cap.handle("syncSystemBars", JSONObject().put("bgHex", "#120F0C").put("isLight", false), r7)
         assertEquals("#120F0C" to false, bars)
+        cap.handle(
+            "syncSystemBars",
+            JSONObject()
+                .put("bgHex", "#0B1614")
+                .put("isLight", false)
+                .put("surfaceHex", "#10211E")
+                .put("cardHex", "#172D29")
+                .put("accentHex", "#34D399")
+                .put("textHex", "#E6F4F0")
+                .put("borderHex", "#24433D"),
+            RecordingResponder(),
+        )
+        assertEquals("#0B1614" to false, bars)
+        assertEquals("#34D399", syncedTheme?.accentHex)
+        assertEquals("#10211E", syncedTheme?.surfaceHex)
         cap.handle("syncSystemBars", JSONObject().put("bgHex", "#F4F1EA").put("isLight", true), RecordingResponder())
         assertEquals("#F4F1EA" to true, bars)
 

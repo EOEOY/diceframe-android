@@ -31,11 +31,15 @@ internal class FloatingControlButton(context: Context) : FrameLayout(context) {
             topMargin = dp(4)
             marginEnd = dp(4)
         })
-        applyPageTheme(isLight = false)
+        applyTheme(PageThemeSnapshot(isLight = false))
     }
 
     fun applyPageTheme(isLight: Boolean) {
-        val colors = if (isLight) LIGHT else DARK
+        applyTheme(PageThemeSnapshot(isLight = isLight))
+    }
+
+    fun applyTheme(snapshot: PageThemeSnapshot) {
+        val colors = SheetThemePalette.resolveFloatingColors(snapshot)
         outline.setColor(colors.surface)
         outline.setStroke(dp(1), colors.border)
         icon.setColorFilter(colors.icon)
@@ -47,21 +51,4 @@ internal class FloatingControlButton(context: Context) : FrameLayout(context) {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
-    private data class Palette(val surface: Int, val border: Int, val icon: Int, val badgeBorder: Int)
-
-    private companion object {
-        val DARK = Palette(
-            surface = Color.parseColor("#CC1B1611"),
-            border = Color.parseColor("#88D8AD52"),
-            icon = Color.parseColor("#D8AD52"),
-            badgeBorder = Color.parseColor("#181410"),
-        )
-        val LIGHT = Palette(
-            surface = Color.parseColor("#F2FFF9EE"),
-            border = Color.parseColor("#A677451B"),
-            icon = Color.parseColor("#694211"),
-            badgeBorder = Color.parseColor("#FFF9EE"),
-        )
-    }
 }

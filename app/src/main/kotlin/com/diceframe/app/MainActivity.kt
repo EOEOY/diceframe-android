@@ -431,7 +431,11 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         )
     }
 
-    override fun onSyncSystemBars(bgHex: String, isLight: Boolean) = applyDynamicSystemBarTheme(bgHex, isLight)
+    override fun onSyncSystemBars(bgHex: String, isLight: Boolean) =
+        applyDynamicSystemBarTheme(PageThemeSnapshot(bgHex = bgHex, isLight = isLight))
+
+    override fun onSyncPageTheme(theme: PageThemeSnapshot) =
+        applyDynamicSystemBarTheme(theme)
 
     override fun onSyncLocale(locale: String) {
         HostStrings.setLocale(applicationContext, locale)
@@ -459,15 +463,15 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         }
     }
 
-    private fun applyDynamicSystemBarTheme(bgHex: String, isLight: Boolean) {
-        val parsed = runCatching { Color.parseColor(bgHex) }.getOrNull() ?: return
-        pageIsLight = isLight
-        DfSheetDialog.setPageTheme(isLight)
+    private fun applyDynamicSystemBarTheme(theme: PageThemeSnapshot) {
+        val parsed = runCatching { Color.parseColor(theme.bgHex) }.getOrNull() ?: return
+        pageIsLight = theme.isLight
+        DfSheetDialog.setPageTheme(theme)
         rootContainer.setBackgroundColor(parsed)
-        floatingControlButton.applyPageTheme(isLight)
+        floatingControlButton.applyTheme(theme)
         WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = isLight
-            isAppearanceLightNavigationBars = isLight
+            isAppearanceLightStatusBars = theme.isLight
+            isAppearanceLightNavigationBars = theme.isLight
         }
     }
 
