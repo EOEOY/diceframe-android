@@ -4,11 +4,12 @@ import android.content.Context
 import java.util.Locale
 
 /**
- * 5-language localization table (zh-CN / en / ja / de / ru) for Android host UI.
+ * Localization table for Android host UI (English baseline with optional locale overrides).
  *
- * Mirrors DiceFrame frontend-v3's 5 registered locales. Defaults to the device's
- * system language on first launch and automatically stays in sync whenever the user
- * switches language inside the WebView via `window.__DF_ANDROID__.syncLocale(...)`.
+ * English (`en`) is the required source of truth; `zh-CN`, `ja`, `de`, and `ru` are optional
+ * overrides that automatically fall back to `en` when omitted or blank. Defaults to the
+ * device's system language on first launch and stays in sync whenever the WebView switches
+ * language via `window.__DF_ANDROID__.syncLocale(...)`.
  */
 object HostStrings {
 
@@ -60,19 +61,31 @@ object HostStrings {
 
     internal fun translate(lang: Lang, key: String, vararg args: Any): String {
         val entry = TABLE[key] ?: return key
-        val template = entry[lang] ?: entry[Lang.EN] ?: key
+        val template = resolveTemplate(entry, lang, key)
         return if (args.isEmpty()) template else runCatching {
             String.format(Locale.ROOT, template, *args)
         }.getOrDefault(template)
     }
 
-    private fun tr(zh: String, en: String, ja: String, de: String, ru: String): Map<Lang, String> = mapOf(
-        Lang.ZH to zh,
-        Lang.EN to en,
-        Lang.JA to ja,
-        Lang.DE to de,
-        Lang.RU to ru,
-    )
+    internal fun resolveTemplate(entry: Map<Lang, String>, lang: Lang, fallbackKey: String): String {
+        return entry[lang]?.takeIf { it.isNotBlank() }
+            ?: entry[Lang.EN]?.takeIf { it.isNotBlank() }
+            ?: fallbackKey
+    }
+
+    internal fun tr(
+        zh: String = "",
+        en: String,
+        ja: String = "",
+        de: String = "",
+        ru: String = "",
+    ): Map<Lang, String> = buildMap {
+        put(Lang.EN, en)
+        if (zh.isNotBlank()) put(Lang.ZH, zh)
+        if (ja.isNotBlank()) put(Lang.JA, ja)
+        if (de.isNotBlank()) put(Lang.DE, de)
+        if (ru.isNotBlank()) put(Lang.RU, ru)
+    }
 
     private val TABLE: Map<String, Map<Lang, String>> = mapOf(
         // Common buttons & states

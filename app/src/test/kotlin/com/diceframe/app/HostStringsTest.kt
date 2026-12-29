@@ -33,4 +33,19 @@ class HostStringsTest {
             assertTrue(message.contains("DiceFrame"))
         }
     }
+
+    @Test
+    fun englishBaselineFallsBackCleanlyWhenOptionalLocalesAreOmitted() {
+        val englishOnly = HostStrings.tr(en = "Clear cache")
+        for (lang in HostStrings.Lang.entries) {
+            assertEquals("Clear cache", HostStrings.resolveTemplate(englishOnly, lang, "clear_cache"))
+        }
+
+        val bilingual = HostStrings.tr(zh = "清理缓存", en = "Clear cache")
+        assertEquals("清理缓存", HostStrings.resolveTemplate(bilingual, HostStrings.Lang.ZH, "clear_cache"))
+        assertEquals("Clear cache", HostStrings.resolveTemplate(bilingual, HostStrings.Lang.EN, "clear_cache"))
+        assertEquals("Clear cache", HostStrings.resolveTemplate(bilingual, HostStrings.Lang.JA, "clear_cache"))
+        assertEquals("Clear cache", HostStrings.resolveTemplate(bilingual, HostStrings.Lang.DE, "clear_cache"))
+        assertEquals("Clear cache", HostStrings.resolveTemplate(bilingual, HostStrings.Lang.RU, "clear_cache"))
+    }
 }

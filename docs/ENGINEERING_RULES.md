@@ -67,14 +67,14 @@
 
 ---
 
-## 5. 五语国际化红线
+## 5. 国际化策略（英文基准 + 可选覆写）
 
-1. 本仓库宿主界面支持与主仓 `frontend-v3` 一致的 **5 种语言**：`zh-CN`、`en`、`ja`、`de`、`ru`。
+1. 本仓库宿主界面支持与主仓 `frontend-v3` 对应的 5 种语言标识（`zh-CN`、`en`、`ja`、`de`、`ru`），但采用 **English-first（英文唯一必填、其他语种可选自动回退英文）** 策略，确保不熟悉中文的海外贡献者可以直接提交英文 PR，也避免薄壳项目背负全量五语维护负担。
 2. **MUST** 遵守双层文案归属：
-   - 运行时动态切换的宿主界面（启动遮罩、控制中心、弹窗、更新器、导出提示等）统一维护在 `HostStrings.kt`，由 `window.__DF_ANDROID__.syncLocale(...)` 与 WebView 实时联动；
-   - 系统级资源（应用名、前台服务通知渠道与通知文案）统一维护在 `app/src/main/res/values{,-zh,-ja,-de,-ru}/strings.xml`。
-3. **MUST NOT** 在 `HostStrings.kt` 之外的 Kotlin UI 文件中新增硬编码中文或面向用户的多语拼接文本；存量 M1-M4 历史硬编码由 `config/i18n_ratchet.json` 棘轮锁定（只减不增，未列文件预算严格为 `0`）。
-4. 新增或修改任何词条后 **MUST** 保证五语齐全且格式占位符（`%s` / `%d` / `%1$s` / `%.1f` 等）完全一致，并全绿通过 `python scripts/check_i18n.py`。
+   - 运行时动态切换的宿主界面（启动遮罩、控制中心、弹窗、更新器、导出提示等）统一维护在 `HostStrings.kt`（支持 `tr(en = "...")` 或 `tr(zh = "...", en = "...")`，缺失语种自动回退 `en`），由 `window.__DF_ANDROID__.syncLocale(...)` 在本地与远程模式下随 WebView 实时联动；
+   - 系统级资源（应用名、前台服务通知渠道与通知文案）以 `app/src/main/res/values/strings.xml`（英文）为唯一必填基准，`values-{zh,ja,de,ru}/strings.xml` 均为可选覆写（缺失键由 Android 系统自动回退英文）。
+3. **MUST NOT** 在 `HostStrings.kt` 之外的 Kotlin UI 文件中新增硬编码中文；存量 M1-M4 历史硬编码由 `config/i18n_ratchet.json` 棘轮锁定（只减不增，未列文件预算严格为 `0`）。
+4. 新增或修改词条后 **MUST** 保证 `en` 非空、所有已填译文的格式占位符（`%s` / `%d` / `%1$s` / `%.1f` 等）与 `en` 一致，并全绿通过 `python scripts/check_i18n.py`。
 
 ---
 

@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
-"""5-language localization audit for diceframe-android.
+"""English-first localization audit for diceframe-android.
+
+Policy:
+- English (`en` in `HostStrings.kt` and `values/strings.xml`) is the only required
+  source language so international contributors never hit a translation barrier.
+- Other locales (`zh-CN`, `ja`, `de`, `ru`) are optional overrides and fall back to
+  English automatically when missing or blank.
+- Any provided translation MUST match English printf-style placeholders (`%s`, `%d`,
+  `%.1f`, `%1$s`, ...) to prevent runtime formatting bugs.
 
 Verifies:
-1. All 5 Android resource files (values, values-zh, values-ja, values-de, values-ru)
-   exist, parse cleanly, share identical string keys, have non-empty values, and use
-   consistent format placeholders.
-2. ``HostStrings.kt`` has zero duplicate keys, exactly 5 non-empty locales per entry,
-   and matching printf-style placeholders across all 5 languages.
-3. Every ``HostStrings.t("...")`` call site across Kotlin sources references a defined key.
-4. No hardcoded CJK UI strings exist in Kotlin string literals outside ``HostStrings.kt``.
+1. `values/strings.xml` exists, parses cleanly, has no duplicate/empty keys. Optional
+   locale overrides (`values-zh`, `values-ja`, `values-de`, `values-ru`), when present,
+   have no malformed XML, empty values, orphan keys, or placeholder mismatches.
+2. `HostStrings.kt` has zero duplicate keys, a non-empty `en` entry per key, and
+   matching placeholders across every provided optional translation. Supports both
+   positional `tr("zh", "en", ...)` and named `tr(en = "...", zh = "...")` calls.
+3. Every `HostStrings.t("...")` call site across Kotlin sources references a defined key.
+4. Hardcoded CJK string literals outside `HostStrings.kt` stay within `i18n_ratchet.json`.
 """
 
 from __future__ import annotations
@@ -27,12 +36,21 @@ KOTLIN_DIR = REPO_ROOT / "app" / "src" / "main" / "kotlin"
 HOST_STRINGS_PATH = KOTLIN_DIR / "com" / "diceframe" / "app" / "HostStrings.kt"
 RATCHET_PATH = REPO_ROOT / "config" / "i18n_ratchet.json"
 
-REQUIRED_XML_LOCALES = ("values", "values-zh", "values-ja", "values-de", "values-ru")
-LANG_NAMES = ("zh-CN", "en", "ja", "de", "ru")
+BASE_XML_LOCALE = "values"
+OPTIONAL_XML_LOCALES = ("values-zh", "values-ja", "values-de", "values-ru")
+POSITIONAL_LANGS = ("zh-CN", "en", "ja", "de", "ru")
+NAMED_ARG_TO_LANG = {
+    "zh": "zh-CN",
+    "en": "en",
+    "ja": "ja",
+    "de": "de",
+    "ru": "ru",
+}
 
 # Matches printf placeholders like %s, %d, %.1f, %1$s while skipping literal %%
 _FORMAT_SPEC_RE = re.compile(r"%(?:%|\d+\$)?[-+# 0,(]*(?:\d+)?(?:\.\d+)?[a-zA-Z]")
 _HOST_CALL_RE = re.compile(r'\bHostStrings\.t\(\s*"([^"]+)"')
+_NAMED_ARG_RE = re.compile(r"([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
@@ -145,10 +163,13 @@ def _read_quoted_string(source: str, start: int) -> tuple[str, int]:
     raise ValueError(f"Unterminated string literal at offset {start}")
 
 
-def parse_host_strings_entries(source: str) -> tuple[list[tuple[str, list[str]]], list[str]]:
-    """Parse ``"key" to tr("zh", "en", "ja", "de", "ru")`` entries from ``HostStrings.kt``."""
+def parse_host_strings_entries(source: str) -> tuple[list[tuple[str, dict[str, str]]], list[str]]:
+    """Parse ``"key" to tr(...)`` entries from ``HostStrings.kt``.
+
+    Supports positional calls (`tr("zh", "en", ...)`) and named calls (`tr(en = "...", zh = "...")`).
+    """
     cleaned = strip_kotlin_comments(source)
-    entries: list[tuple[str, list[str]]] = []
+    entries: list[tuple[str, dict[str, str]]] = []
     errors: list[str] = []
     pattern = re.compile(r'"([^"]+)"\s+to\s+tr\s*\(')
     pos = 0
@@ -158,34 +179,71 @@ def parse_host_strings_entries(source: str) -> tuple[list[tuple[str, list[str]]]
             break
         key = m.group(1)
         i = m.end()
-        args: list[str] = []
+        lang_map: dict[str, str] = {}
+        positional_idx = 0
+        seen_named = False
+        closed = False
         n = len(cleaned)
         while i < n:
             while i < n and cleaned[i] in " \t\r\n,":
                 i += 1
             if i < n and cleaned[i] == ")":
                 i += 1
+                closed = True
                 break
-            if i < n and cleaned[i] == '"':
+            named = _NAMED_ARG_RE.match(cleaned, i)
+            if named:
+                seen_named = True
+                arg_name = named.group(1)
+                i = named.end()
+                if arg_name not in NAMED_ARG_TO_LANG:
+                    errors.append(f"HostStrings.kt: unknown named argument '{arg_name}' in tr(...) for key '{key}'")
+                    break
+                if i >= n or cleaned[i] != '"':
+                    errors.append(f"HostStrings.kt: expected string literal for '{arg_name}' in key '{key}'")
+                    break
                 val, i = _read_quoted_string(cleaned, i)
-                args.append(val)
+                target_lang = NAMED_ARG_TO_LANG[arg_name]
+                if target_lang in lang_map:
+                    errors.append(f"HostStrings.kt: duplicate locale '{target_lang}' for key '{key}'")
+                lang_map[target_lang] = val
+            elif i < n and cleaned[i] == '"':
+                if seen_named:
+                    errors.append(f"HostStrings.kt: positional argument after named argument for key '{key}'")
+                    break
+                val, i = _read_quoted_string(cleaned, i)
+                if positional_idx >= len(POSITIONAL_LANGS):
+                    errors.append(f"HostStrings.kt: too many positional arguments in tr(...) for key '{key}'")
+                    break
+                target_lang = POSITIONAL_LANGS[positional_idx]
+                positional_idx += 1
+                lang_map[target_lang] = val
             else:
                 errors.append(f"HostStrings.kt: unexpected token inside tr(...) for key '{key}'")
+                closed = True
                 break
-        entries.append((key, args))
+        if not closed:
+            errors.append(f"HostStrings.kt: unterminated tr(...) call for key '{key}'")
+        entries.append((key, lang_map))
         pos = i
     return entries, errors
 
 
-def check_xml_strings(res_dir: Path) -> list[str]:
+def check_xml_strings(res_dir: Path) -> tuple[list[str], int]:
+    """Verify required English `values/strings.xml` and any optional locale override XMLs."""
     errors: list[str] = []
     locale_maps: dict[str, dict[str, str]] = {}
 
-    for folder in REQUIRED_XML_LOCALES:
+    base_path = res_dir / BASE_XML_LOCALE / "strings.xml"
+    if not base_path.is_file():
+        return [f"Missing required English strings resource: {base_path.relative_to(REPO_ROOT)}"], 0
+
+    folders_to_check = [BASE_XML_LOCALE] + [
+        folder for folder in OPTIONAL_XML_LOCALES if (res_dir / folder / "strings.xml").is_file()
+    ]
+
+    for folder in folders_to_check:
         xml_path = res_dir / folder / "strings.xml"
-        if not xml_path.is_file():
-            errors.append(f"Missing Android strings resource: {xml_path.relative_to(REPO_ROOT)}")
-            continue
         try:
             root = ET.parse(xml_path).getroot()
         except ET.ParseError as exc:
@@ -205,19 +263,16 @@ def check_xml_strings(res_dir: Path) -> list[str]:
             entries[name] = value
         locale_maps[folder] = entries
 
-    base = locale_maps.get("values")
+    base = locale_maps.get(BASE_XML_LOCALE)
     if base is None:
-        return errors
+        return errors, len(folders_to_check)
 
     base_keys = set(base.keys())
     for folder, entries in locale_maps.items():
-        if folder == "values":
+        if folder == BASE_XML_LOCALE:
             continue
         keys = set(entries.keys())
-        missing = sorted(base_keys - keys)
         extra = sorted(keys - base_keys)
-        if missing:
-            errors.append(f"{folder}/strings.xml missing keys: {', '.join(missing)}")
         if extra:
             errors.append(f"{folder}/strings.xml has extra keys not in values/strings.xml: {', '.join(extra)}")
         for key in sorted(base_keys & keys):
@@ -228,13 +283,14 @@ def check_xml_strings(res_dir: Path) -> list[str]:
                     f"{folder}/strings.xml placeholder mismatch for '{key}': "
                     f"expected {dict(base_ph)}, got {dict(loc_ph)}"
                 )
-    return errors
+    return errors, len(folders_to_check)
 
 
-def check_host_strings(host_strings_path: Path, kotlin_dir: Path) -> tuple[list[str], int]:
+def check_host_strings(host_strings_path: Path, kotlin_dir: Path) -> tuple[list[str], int, dict[str, int]]:
     errors: list[str] = []
+    coverage: dict[str, int] = {lang: 0 for lang in POSITIONAL_LANGS}
     if not host_strings_path.is_file():
-        return [f"Missing HostStrings.kt at {host_strings_path}"], 0
+        return [f"Missing HostStrings.kt at {host_strings_path}"], 0, coverage
 
     source = host_strings_path.read_text(encoding="utf-8")
     entries, parse_errors = parse_host_strings_entries(source)
@@ -242,28 +298,32 @@ def check_host_strings(host_strings_path: Path, kotlin_dir: Path) -> tuple[list[
 
     if not entries:
         errors.append("HostStrings.kt: failed to parse any localization entries")
-        return errors, 0
+        return errors, 0, coverage
 
     seen: set[str] = set()
-    for key, values in entries:
+    for key, lang_map in entries:
         if key in seen:
             errors.append(f"HostStrings.kt: duplicate key '{key}'")
         seen.add(key)
-        if len(values) != len(LANG_NAMES):
-            errors.append(
-                f"HostStrings.kt: key '{key}' has {len(values)} translations (expected {len(LANG_NAMES)})"
-            )
+
+        en_val = lang_map.get("en", "").strip()
+        if not en_val:
+            errors.append(f"HostStrings.kt: key '{key}' is missing required English ('en') text")
             continue
-        for lang_name, val in zip(LANG_NAMES, values, strict=True):
-            if not val.strip():
-                errors.append(f"HostStrings.kt: key '{key}' has empty translation for {lang_name}")
-        ref_ph = extract_placeholders(values[0])
-        for lang_name, val in zip(LANG_NAMES[1:], values[1:], strict=True):
+
+        ref_ph = extract_placeholders(en_val)
+        for lang_name in POSITIONAL_LANGS:
+            val = lang_map.get(lang_name, "").strip()
+            if not val:
+                continue
+            coverage[lang_name] += 1
+            if lang_name == "en":
+                continue
             cur_ph = extract_placeholders(val)
             if cur_ph != ref_ph:
                 errors.append(
                     f"HostStrings.kt: placeholder mismatch for '{key}' ({lang_name}): "
-                    f"zh-CN has {ref_ph}, {lang_name} has {cur_ph}"
+                    f"en has {ref_ph}, {lang_name} has {cur_ph}"
                 )
 
     # Check all HostStrings.t("...") call sites across Kotlin files
@@ -275,7 +335,7 @@ def check_host_strings(host_strings_path: Path, kotlin_dir: Path) -> tuple[list[
                 rel = kt_file.relative_to(REPO_ROOT).as_posix()
                 errors.append(f"{rel}: unknown HostStrings.t key '{key}'")
 
-    return errors, len(seen)
+    return errors, len(seen), coverage
 
 
 def check_hardcoded_cjk_in_kotlin(kotlin_dir: Path) -> list[str]:
@@ -386,8 +446,9 @@ def run_audit(
     ratchet_path: Path = RATCHET_PATH,
 ) -> list[str]:
     errors: list[str] = []
-    errors.extend(check_xml_strings(res_dir))
-    host_errors, host_count = check_host_strings(host_strings_path, kotlin_dir)
+    xml_errors, xml_locale_count = check_xml_strings(res_dir)
+    errors.extend(xml_errors)
+    host_errors, host_count, coverage = check_host_strings(host_strings_path, kotlin_dir)
     errors.extend(host_errors)
 
     raw_cjk = check_hardcoded_cjk_in_kotlin(kotlin_dir)
@@ -396,8 +457,10 @@ def run_audit(
     errors.extend(ratchet_violations)
 
     if not errors:
+        cov_summary = ", ".join(f"{lang}={coverage[lang]}/{host_count}" for lang in ("en", "zh-CN", "ja", "de", "ru"))
         print(
-            f"[check_i18n] OK: 5 XML locales synced, {host_count} HostStrings keys x 5 locales verified, "
+            f"[check_i18n] OK: {xml_locale_count} XML locale(s) verified (English baseline), "
+            f"{host_count} HostStrings keys ({cov_summary}), "
             f"hardcoded CJK ratchet within budget ({total_debt}/{sum(budgets.values())})."
         )
         for tip in improvements:

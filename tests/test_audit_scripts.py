@@ -150,3 +150,105 @@ def test_cjk_ratchet_blocks_growth_and_reports_debt_reduction() -> None:
     assert total == 3
     assert any("NewFile.kt" in v and "budget 0" in v for v in violations)
     assert any("A.kt: 3 -> 2" in tip for tip in improvements)
+
+
+def test_check_host_strings_allows_english_only_and_catches_placeholder_mismatch(tmp_path: Path) -> None:
+    kt_dir = tmp_path / "kt"
+    kt_dir.mkdir()
+    host = kt_dir / "HostStrings.kt"
+    host.write_text(
+        'object HostStrings {\n'
+        '  private val TABLE = mapOf(\n'
+        '    "en_only" to tr(en = "Clear %d files"),\n'
+        '    "bilingual" to tr("清理 %d 个文件", "Clear %d files"),\n'
+        '    "named_pair" to tr(en = "Hello %s", zh = "你好 %s"),\n'
+        '  )\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    (kt_dir / "Usage.kt").write_text('val a = HostStrings.t("en_only", 2)\n', encoding="utf-8")
+
+    orig_root = check_i18n.REPO_ROOT
+    check_i18n.REPO_ROOT = tmp_path
+    try:
+        errors, count, cov = check_i18n.check_host_strings(host, kt_dir)
+    finally:
+        check_i18n.REPO_ROOT = orig_root
+
+    assert errors == []
+    assert count == 3
+    assert cov["en"] == 3
+    assert cov["zh-CN"] == 2
+    assert cov["ja"] == 0
+
+    # Missing English or mismatched placeholder must still fail.
+    bad_host = kt_dir / "BadHost.kt"
+    bad_host.write_text(
+        'object HostStrings {\n'
+        '  private val TABLE = mapOf(\n'
+        '    "no_en" to tr(zh = "仅中文"),\n'
+        '    "bad_ph" to tr(en = "Hello %s", ja = "こんにちは %d"),\n'
+        '  )\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    orig_root = check_i18n.REPO_ROOT
+    check_i18n.REPO_ROOT = tmp_path
+    try:
+        bad_errors, _, _ = check_i18n.check_host_strings(bad_host, kt_dir)
+    finally:
+        check_i18n.REPO_ROOT = orig_root
+
+    assert any("no_en" in e and "English" in e for e in bad_errors)
+    assert any("bad_ph" in e and "placeholder mismatch" in e for e in bad_errors)
+
+
+def test_check_xml_strings_allows_partial_overrides_but_blocks_orphans_and_bad_placeholders(tmp_path: Path) -> None:
+    res = tmp_path / "res"
+    (res / "values").mkdir(parents=True)
+    (res / "values-zh").mkdir(parents=True)
+    (res / "values" / "strings.xml").write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<resources>\n'
+        '  <string name="app_name">DiceFrame</string>\n'
+        '  <string name="ready">Ready: %1$s</string>\n'
+        '</resources>\n',
+        encoding="utf-8",
+    )
+    # Partial translation (only translates "ready", omits "app_name") should pass.
+    (res / "values-zh" / "strings.xml").write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<resources>\n'
+        '  <string name="ready">就绪：%1$s</string>\n'
+        '</resources>\n',
+        encoding="utf-8",
+    )
+
+    orig_root = check_i18n.REPO_ROOT
+    check_i18n.REPO_ROOT = tmp_path
+    try:
+        ok_errors, locale_count = check_i18n.check_xml_strings(res)
+    finally:
+        check_i18n.REPO_ROOT = orig_root
+
+    assert ok_errors == []
+    assert locale_count == 2
+
+    # Extra orphan key and placeholder mismatch must fail.
+    (res / "values-zh" / "strings.xml").write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<resources>\n'
+        '  <string name="ready">就绪：%1$d</string>\n'
+        '  <string name="ghost_key">幽灵</string>\n'
+        '</resources>\n',
+        encoding="utf-8",
+    )
+    orig_root = check_i18n.REPO_ROOT
+    check_i18n.REPO_ROOT = tmp_path
+    try:
+        bad_errors, _ = check_i18n.check_xml_strings(res)
+    finally:
+        check_i18n.REPO_ROOT = orig_root
+
+    assert any("ghost_key" in e for e in bad_errors)
+    assert any("placeholder mismatch" in e for e in bad_errors)

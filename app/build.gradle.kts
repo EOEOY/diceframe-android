@@ -115,6 +115,7 @@ android {
             "GradleDependency",
             "AndroidGradlePluginVersion",
             "NewerVersionAvailable",
+            "MissingTranslation",
         )
     }
 
