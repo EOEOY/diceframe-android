@@ -7,6 +7,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
@@ -26,11 +27,49 @@ data class AndroidReleaseInfo(
 )
 
 object AppUpdater {
+    const val CHANNEL_STABLE = "stable"
+    const val CHANNEL_PREVIEW = "preview"
+
     private val MIRROR_PREFIXES = listOf(
         "",
         "https://ghfast.top/",
         "https://gh-proxy.com/",
     )
+
+    internal fun normalizeChannel(raw: String?): String {
+        return if (raw.orEmpty().trim().equals(CHANNEL_PREVIEW, ignoreCase = true)) {
+            CHANNEL_PREVIEW
+        } else {
+            CHANNEL_STABLE
+        }
+    }
+
+    internal fun readConfiguredChannel(configFile: File): String {
+        if (!configFile.isFile) return CHANNEL_STABLE
+        return runCatching {
+            val obj = JSONObject(configFile.readText(Charsets.UTF_8))
+            normalizeChannel(obj.optString("update_channel", CHANNEL_STABLE))
+        }.getOrDefault(CHANNEL_STABLE)
+    }
+
+    internal fun extractPreviewManifestUrl(releasesJson: String): String? {
+        val arr = JSONArray(releasesJson)
+        for (i in 0 until arr.length()) {
+            val rel = arr.optJSONObject(i) ?: continue
+            if (rel.optBoolean("draft", false)) continue
+            val assets = rel.optJSONArray("assets") ?: continue
+            for (j in 0 until assets.length()) {
+                val asset = assets.optJSONObject(j) ?: continue
+                if (asset.optString("name", "") != "android-manifest.json") continue
+                val url = asset.optString("browser_download_url", "").trim()
+                if (isTrustedGithubReleaseUrl(url)) return url
+            }
+        }
+        return null
+    }
+
+    private fun isTrustedGithubReleaseUrl(url: String): Boolean =
+        url.startsWith("https://github.com/") || url.startsWith("https://objects.githubusercontent.com/")
 
     internal fun buildMirrorCandidates(rawUrl: String): List<String> =
         MIRROR_PREFIXES.map { prefix -> if (prefix.isEmpty()) rawUrl else "$prefix$rawUrl" }
@@ -49,10 +88,43 @@ object AppUpdater {
         )
     }
 
-    fun checkLatestRelease(repo: String = BuildConfig.UPDATE_REPO): Result<AndroidReleaseInfo> {
+    fun checkLatestRelease(
+        repo: String = BuildConfig.UPDATE_REPO,
+        channel: String = CHANNEL_STABLE,
+    ): Result<AndroidReleaseInfo> {
+        val normalizedChannel = normalizeChannel(channel)
+        if (normalizedChannel == CHANNEL_PREVIEW) {
+            val previewManifestUrl = fetchPreviewManifestUrl(repo)
+            if (!previewManifestUrl.isNullOrBlank()) {
+                val previewResult = fetchManifestFromMirrors(previewManifestUrl, repo)
+                if (previewResult.isSuccess) return previewResult
+            }
+        }
         val rawManifestUrl = "https://github.com/$repo/releases/latest/download/android-manifest.json"
-        var lastError: Throwable? = null
+        return fetchManifestFromMirrors(rawManifestUrl, repo)
+    }
 
+    private fun fetchPreviewManifestUrl(repo: String): String? {
+        val apiUrl = "https://api.github.com/repos/$repo/releases?per_page=10"
+        return runCatching {
+            val request = Request.Builder()
+                .url(apiUrl)
+                .header("Accept", "application/vnd.github+json")
+                .get()
+                .build()
+            HttpClients.defaultClient.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string() ?: return null
+                extractPreviewManifestUrl(body)
+            }
+        }.getOrNull()
+    }
+
+    private fun fetchManifestFromMirrors(
+        rawManifestUrl: String,
+        repo: String,
+    ): Result<AndroidReleaseInfo> {
+        var lastError: Throwable? = null
         for (candidateUrl in buildMirrorCandidates(rawManifestUrl)) {
             try {
                 val request = Request.Builder().url(candidateUrl).get().build()

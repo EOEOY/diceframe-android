@@ -24,6 +24,7 @@ import android.widget.TextView
 import androidx.appcompat.widget.AppCompatTextView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.widget.NestedScrollView
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 
@@ -81,6 +82,7 @@ internal object SheetUiKit {
         title: String,
         subtitle: String,
         colors: SheetColors,
+        includeImeInset: Boolean = false,
         onBack: () -> Unit,
     ): LinearLayout {
         val baseBottomPad = dp(activity, 20)
@@ -95,11 +97,16 @@ internal object SheetUiKit {
             setPadding(dp(activity, 18), dp(activity, 8), dp(activity, 18), baseBottomPad)
             ViewCompat.setOnApplyWindowInsetsListener(this) { view, insets ->
                 val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+                val imeBottom = if (includeImeInset) {
+                    insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                } else {
+                    0
+                }
                 view.setPadding(
                     dp(activity, 18),
                     dp(activity, 8),
                     dp(activity, 18),
-                    baseBottomPad + navBottom,
+                    baseBottomPad + maxOf(navBottom, imeBottom),
                 )
                 insets
             }
@@ -147,6 +154,23 @@ internal object SheetUiKit {
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 10))
                 })
             }
+        }
+    }
+
+    fun createSheetScrollView(
+        activity: Activity,
+        content: View,
+        maxHeightRatio: Float,
+    ): NestedScrollView {
+        val maxHeightPx = (activity.resources.displayMetrics.heightPixels * maxHeightRatio).toInt()
+        return MaxHeightNestedScrollView(activity, maxHeightPx).apply {
+            addView(content)
+            isVerticalScrollBarEnabled = false
+            isFillViewport = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
         }
     }
 
@@ -484,6 +508,20 @@ internal object SheetUiKit {
             cornerRadius = radiusPx
         }
         return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
+    }
+
+    private class MaxHeightNestedScrollView(
+        context: Context,
+        private val maxHeightPx: Int,
+    ) : NestedScrollView(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val boundedSpec = if (maxHeightPx > 0) {
+                MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+            } else {
+                heightMeasureSpec
+            }
+            super.onMeasure(widthMeasureSpec, boundedSpec)
+        }
     }
 
     private class TileSubtitleView(

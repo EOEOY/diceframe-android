@@ -1814,7 +1814,8 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         }
 
         ioExecutor.execute {
-            val result = AppUpdater.checkLatestRelease()
+            val channel = AppUpdater.readConfiguredChannel(File(filesDir, "diceframe_data/config.json"))
+            val result = AppUpdater.checkLatestRelease(channel = channel)
             runOnUiThread {
                 progress?.dismiss()
                 if (isFinishing || isDestroyed) return@runOnUiThread

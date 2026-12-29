@@ -2,8 +2,11 @@ package com.diceframe.app
 
 import org.json.JSONException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 class AppUpdaterTest {
 
@@ -45,5 +48,61 @@ class AppUpdaterTest {
         assertEquals(raw, candidates[0])
         assertEquals("https://ghfast.top/$raw", candidates[1])
         assertEquals("https://gh-proxy.com/$raw", candidates[2])
+    }
+
+    @Test
+    fun readConfiguredChannelReadsPreviewAndFallsBackToStable() {
+        val dir = Files.createTempDirectory("df-updater-test").toFile()
+        try {
+            val cfg = File(dir, "config.json")
+            assertEquals("stable", AppUpdater.readConfiguredChannel(cfg))
+
+            cfg.writeText("""{"update_channel":"preview"}""", Charsets.UTF_8)
+            assertEquals("preview", AppUpdater.readConfiguredChannel(cfg))
+
+            cfg.writeText("""{"update_channel":"unknown"}""", Charsets.UTF_8)
+            assertEquals("stable", AppUpdater.readConfiguredChannel(cfg))
+
+            cfg.writeText("not-json", Charsets.UTF_8)
+            assertEquals("stable", AppUpdater.readConfiguredChannel(cfg))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun extractPreviewManifestUrlSkipsDraftsAndHttpUrls() {
+        val releasesJson = """
+            [
+              {
+                "draft": true,
+                "prerelease": true,
+                "assets": [
+                  {"name": "android-manifest.json", "browser_download_url": "https://github.com/diceframe/diceframe-android/releases/download/draft/android-manifest.json"}
+                ]
+              },
+              {
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                  {"name": "android-manifest.json", "browser_download_url": "http://insecure.example/android-manifest.json"}
+                ]
+              },
+              {
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                  {"name": "diceframe.apk", "browser_download_url": "https://github.com/diceframe/diceframe-android/releases/download/v5.1.0-rc.1-android.1/diceframe.apk"},
+                  {"name": "android-manifest.json", "browser_download_url": "https://github.com/diceframe/diceframe-android/releases/download/v5.1.0-rc.1-android.1/android-manifest.json"}
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        assertEquals(
+            "https://github.com/diceframe/diceframe-android/releases/download/v5.1.0-rc.1-android.1/android-manifest.json",
+            AppUpdater.extractPreviewManifestUrl(releasesJson),
+        )
+        assertNull(AppUpdater.extractPreviewManifestUrl("[]"))
     }
 }

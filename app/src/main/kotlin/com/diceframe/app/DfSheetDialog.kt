@@ -139,21 +139,7 @@ object DfSheetDialog {
             }
         }
 
-        val maxBodyHeight = (activity.resources.displayMetrics.heightPixels * 0.68f).toInt()
-        val scroll = ScrollView(activity).apply {
-            addView(body)
-            isVerticalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-            addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
-                if (view.height > maxBodyHeight) {
-                    view.layoutParams = view.layoutParams.apply { height = maxBodyHeight }
-                }
-            }
-        }
-        root.addView(scroll)
+        root.addView(SheetUiKit.createSheetScrollView(activity, body, maxHeightRatio = 0.66f))
 
         root.addView(SheetUiKit.buildSecondaryButton(activity, HostStrings.t("close"), colors) {
             dialog.dismiss()
@@ -192,16 +178,7 @@ object DfSheetDialog {
             })
         }
 
-        val maxListHeight = (activity.resources.displayMetrics.heightPixels * 0.56f).toInt()
-        val scroll = ScrollView(activity).apply {
-            addView(listLayout)
-            isVerticalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                if (items.size > 6) maxListHeight else ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-        }
-        root.addView(scroll)
+        root.addView(SheetUiKit.createSheetScrollView(activity, listLayout, maxHeightRatio = 0.56f))
 
         root.addView(SheetUiKit.buildSecondaryButton(activity, footerActionText, colors) {
             dialog.dismiss()
@@ -231,7 +208,13 @@ object DfSheetDialog {
     ): Dialog {
         val colors = currentColors()
         val dialog = SheetUiKit.createBottomSheet(activity, resizeForIme = true)
-        val root = SheetUiKit.createSheetRoot(activity, title, subtitle, colors) { dialog.dismiss() }
+        val root = SheetUiKit.createSheetRoot(
+            activity = activity,
+            title = title,
+            subtitle = subtitle,
+            colors = colors,
+            includeImeInset = true,
+        ) { dialog.dismiss() }
 
         val inputs = mutableMapOf<String, EditText>()
         val checkboxes = mutableMapOf<String, CheckBox>()
@@ -303,16 +286,7 @@ object DfSheetDialog {
             }
         }
 
-        val maxFormHeight = (activity.resources.displayMetrics.heightPixels * 0.52f).toInt()
-        val scroll = ScrollView(activity).apply {
-            addView(formCol)
-            isVerticalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                if (fields.size > 4) maxFormHeight else ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-        }
-        root.addView(scroll)
+        root.addView(SheetUiKit.createSheetScrollView(activity, formCol, maxHeightRatio = 0.52f))
 
         val btnRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -535,16 +509,18 @@ object DfSheetDialog {
                 SheetUiKit.dp(activity, 10),
             )
         }
-        val boxHeight = (activity.resources.displayMetrics.heightPixels * 0.50f).toInt()
-        root.addView(ScrollView(activity).apply {
-            addView(tv)
+        val logScroll = SheetUiKit.createSheetScrollView(activity, tv, maxHeightRatio = 0.50f).apply {
             background = GradientDrawable().apply {
                 setColor(colors.inputBg)
                 cornerRadius = SheetUiKit.dp(activity, 12).toFloat()
                 setStroke(SheetUiKit.dp(activity, 1), colors.border)
             }
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, boxHeight)
-        })
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (activity.resources.displayMetrics.heightPixels * 0.50f).toInt(),
+            )
+        }
+        root.addView(logScroll)
 
         val btnRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
