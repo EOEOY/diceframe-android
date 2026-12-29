@@ -15,9 +15,9 @@
 
 - **双仓边界清晰**：核心游戏引擎、规则系统、AI 调度、WebUI 界面与通用 API 属于主仓库 `diceframe/diceframe`；本仓库只负责 Android 宿主壳、Chaquopy 嵌入式运行时适配、原生能力桥接（导出/分享/更新/沉浸状态栏/前台服务）与 APK 构建发布。**禁止**在安卓仓分叉或复制维护核心业务与前端代码。
 - **临时兼容层必须可退场**：为兼容上游未合并能力引入的 fallback shim（例如 `android_handoff_*`），必须保持显式探测开关、只作过渡并在上游主仓合入原生能力后及时移除。
-- **反硬编码与五语国际化红线**：
-  - 宿主所有面向用户的文案必须五语齐全（`zh-CN` / `en` / `ja` / `de` / `ru`），分别维护在 `HostStrings.kt`（运行时随 WebView 语言热同步）与 `app/src/main/res/values{,-zh,-ja,-de,-ru}/strings.xml`（系统通知等 Android 原生资源）。
-  - **禁止**在 `HostStrings.kt` 之外的任意 Kotlin UI 代码中写死中文或面向用户的双语三元文案；新增/修改词条必须通过 `python scripts/check_i18n.py`。
+- **英文基准与轻量国际化红线**：
+  - 宿主面向用户的文案以 **英文（`en`）为唯一必填源语言**（`HostStrings.kt` 中 `en` 必填，系统资源 `app/src/main/res/values/strings.xml` 为必填基准）；中文（`zh-CN`）及 `ja` / `de` / `ru` 均为**可选覆写**，未填写时运行时自动回退英文（方便不熟悉中文的海外贡献者直接提交英文 PR，也避免给维护者制造 5 语填空压力）。
+  - 任何已填写的译文必须保持与 `en` 相同的格式占位符，且**禁止**在 `HostStrings.kt` 之外的任意 Kotlin UI 代码中新增硬编码中文；改动词条后须通过 `python scripts/check_i18n.py`。
 - **原生桥接与安全不变量**：
   - WebView 与宿主通信采用基于 AndroidX `WebViewCompat.addWebMessageListener` + `OriginGuard` 的可插拔能力注册表（`AndroidBridgeHost` + `CapabilityCatalog`）。新增或移除原生能力模块必须同步登记在 `CapabilityCatalog.REGISTERED_MODULES` 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) §4.1（由 `CapabilityArchitectureTest` 与 `scripts/check_repo_hygiene.py` 双向门禁把关）。
   - 严禁绕过 `OriginGuard` 来源白名单、`127.0.0.1` 回环鉴权、`/__android_bootstrap` 一次性票据消费校验、`AssetExtractor` 的 zip-slip 路径防护、`NativeFileExporter` 的文件名清洗与 64 MB 体积上限，或扩大 `FileProvider` 暴露范围。

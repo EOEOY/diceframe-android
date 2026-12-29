@@ -14,6 +14,35 @@
 
     let frame = 0;
     let lastSignature = '';
+    let lastLocale = '';
+
+    function readPageLocale() {
+      const rawLang =
+        (typeof root.lang === 'string' && root.lang) ||
+        (typeof root.getAttribute === 'function' ? root.getAttribute('lang') : '') ||
+        '';
+      const attrLang = String(rawLang).trim();
+      if (attrLang) return attrLang;
+      try {
+        if (typeof localStorage !== 'undefined' && localStorage) {
+          return (
+            localStorage.getItem('diceframe_locale') ||
+            localStorage.getItem('trpg_locale') ||
+            ''
+          ).trim();
+        }
+      } catch (_) {
+        // Ignore storage errors in restricted origins
+      }
+      return '';
+    }
+
+    function syncLocale() {
+      const locale = readPageLocale();
+      if (!locale || locale === lastLocale) return;
+      lastLocale = locale;
+      bridge.postMessage(JSON.stringify({ method: 'syncLocale', params: { locale } }));
+    }
 
     function toRgbHex(cssColor, backdropHex) {
       if (!cssColor) return null;
@@ -51,6 +80,7 @@
     }
 
     function sync() {
+      syncLocale();
       const styles = getComputedStyle(root);
       const canvasColor = styles.getPropertyValue('--bg-canvas').trim();
       const bg = toRgbHex(canvasColor, null) || toRgbHex(getComputedStyle(document.body).backgroundColor, null);
@@ -91,7 +121,7 @@
 
     new MutationObserver(schedule).observe(root, {
       attributes: true,
-      attributeFilter: ['class', 'data-theme', 'data-skin', 'style'],
+      attributeFilter: ['class', 'data-theme', 'data-skin', 'style', 'lang'],
     });
     window.addEventListener('load', schedule, { once: true });
     sync();

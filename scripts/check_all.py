@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 CHECKS: list[tuple[str, list[str]]] = [
     ("Ruff lint", [sys.executable, "-m", "ruff", "check", "app/src/main/python", "scripts", "tests"]),
-    ("5-language i18n audit", [sys.executable, "scripts/check_i18n.py"]),
+    ("Localization audit (English-first)", [sys.executable, "scripts/check_i18n.py"]),
     ("Repo hygiene & contract audit", [sys.executable, "scripts/check_repo_hygiene.py"]),
     ("Python unit tests", [sys.executable, "-m", "pytest", "-q", "tests"]),
 ]

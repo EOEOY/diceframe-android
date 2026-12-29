@@ -6,9 +6,9 @@ const { runInNewContext } = require('node:vm');
 
 const script = readFileSync(path.join(__dirname, '../app/src/main/assets/webview-theme.js'), 'utf8');
 
-function createHarness(initialVars) {
+function createHarness(initialVars, initialLang = '') {
   const messages = [];
-  const root = {};
+  const root = { lang: initialLang };
   let vars = { ...initialVars };
   let themeChanged;
   let nextFrame;
@@ -63,6 +63,11 @@ function createHarness(initialVars) {
     ready: () => onReady(),
     setVars: (next) => {
       vars = { ...next };
+      themeChanged();
+      nextFrame();
+    },
+    setLang: (nextLang) => {
+      root.lang = nextLang;
       themeChanged();
       nextFrame();
     },
@@ -150,5 +155,20 @@ test('emits empty optional skin tokens when a page only defines --bg-canvas', ()
         borderHex: '',
       },
     },
+  ]);
+});
+
+test('syncs page html lang changes over the bridge for both local and remote pages', () => {
+  const h = createHarness({ '--bg-canvas': '#120f0c' }, 'zh-CN');
+  h.ready();
+  h.setLang('zh-CN'); // duplicate should be ignored
+  h.setLang('en');
+  h.setLang('ja');
+
+  const localeMessages = h.messages.filter((m) => m.method === 'syncLocale');
+  assert.deepEqual(localeMessages, [
+    { method: 'syncLocale', params: { locale: 'zh-CN' } },
+    { method: 'syncLocale', params: { locale: 'en' } },
+    { method: 'syncLocale', params: { locale: 'ja' } },
   ]);
 });
