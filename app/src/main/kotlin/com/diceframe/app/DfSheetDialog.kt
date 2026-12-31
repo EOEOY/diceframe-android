@@ -114,6 +114,7 @@ object DfSheetDialog {
         setPageTheme(isLight)
         val colors = currentColors()
         val dialog = SheetUiKit.createBottomSheet(activity)
+        val closeGuard = SheetUiKit.SheetCloseGuard(dialog)
         val root = SheetUiKit.createSheetRoot(activity, title, subtitle, colors)
 
         val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
@@ -121,20 +122,17 @@ object DfSheetDialog {
             body.addView(SheetUiKit.buildSectionHeader(activity, section.title, colors, topGap = index > 0))
             for (row in section.rows) {
                 body.addView(SheetUiKit.buildRowCard(activity, row, colors) {
-                    if (row.closePanelOnClick) dialog.dismiss()
-                    row.onClick()
+                    if (row.closePanelOnClick) closeGuard.closeAndRun(row.onClick) else row.onClick()
                 })
             }
             if (section.tiles.isNotEmpty()) {
                 body.addView(SheetUiKit.buildTileGrid(activity, section.tiles, colors) { tile ->
-                    if (tile.closePanelOnClick) dialog.dismiss()
-                    tile.onClick()
+                    if (tile.closePanelOnClick) closeGuard.closeAndRun(tile.onClick) else tile.onClick()
                 })
             }
             for (row in section.footerRows) {
                 body.addView(SheetUiKit.buildRowCard(activity, row, colors) {
-                    if (row.closePanelOnClick) dialog.dismiss()
-                    row.onClick()
+                    if (row.closePanelOnClick) closeGuard.closeAndRun(row.onClick) else row.onClick()
                 })
             }
         }
@@ -142,7 +140,7 @@ object DfSheetDialog {
         root.addView(SheetUiKit.createSheetScrollView(activity, body, maxHeightRatio = 0.66f))
 
         root.addView(SheetUiKit.buildSecondaryButton(activity, HostStrings.t("close"), colors) {
-            dialog.dismiss()
+            closeGuard.closeAndRun()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -168,21 +166,20 @@ object DfSheetDialog {
     ): Dialog {
         val colors = currentColors()
         val dialog = SheetUiKit.createBottomSheet(activity)
+        val closeGuard = SheetUiKit.SheetCloseGuard(dialog)
         val root = SheetUiKit.createSheetRoot(activity, title, subtitle, colors)
 
         val listLayout = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         for (item in items) {
             listLayout.addView(SheetUiKit.buildRowCard(activity, item, colors) {
-                if (dismissOnItemClick) dialog.dismiss()
-                item.onClick()
+                if (dismissOnItemClick) closeGuard.closeAndRun(item.onClick) else item.onClick()
             })
         }
 
         root.addView(SheetUiKit.createSheetScrollView(activity, listLayout, maxHeightRatio = 0.56f))
 
         root.addView(SheetUiKit.buildSecondaryButton(activity, footerActionText, colors) {
-            dialog.dismiss()
-            onFooterAction?.invoke()
+            closeGuard.closeAndRun(onFooterAction)
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -208,6 +205,7 @@ object DfSheetDialog {
     ): Dialog {
         val colors = currentColors()
         val dialog = SheetUiKit.createBottomSheet(activity, resizeForIme = true)
+        val closeGuard = SheetUiKit.SheetCloseGuard(dialog)
         val root = SheetUiKit.createSheetRoot(
             activity = activity,
             title = title,
@@ -296,7 +294,7 @@ object DfSheetDialog {
             ).apply { topMargin = SheetUiKit.dp(activity, 12) }
         }
         btnRow.addView(SheetUiKit.buildSecondaryButton(activity, cancelText, colors) {
-            dialog.dismiss()
+            closeGuard.closeAndRun()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = SheetUiKit.dp(activity, 8)
@@ -305,8 +303,7 @@ object DfSheetDialog {
         btnRow.addView(SheetUiKit.buildPrimaryButton(activity, submitText, danger = false, colors) {
             val valMap = inputs.mapValues { it.value.text?.toString().orEmpty() }
             val chkMap = checkboxes.mapValues { it.value.isChecked }
-            dialog.dismiss()
-            onSubmit(valMap, chkMap)
+            closeGuard.closeAndRun { onSubmit(valMap, chkMap) }
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.35f)
         })
@@ -358,10 +355,17 @@ object DfSheetDialog {
             ).apply { bottomMargin = SheetUiKit.dp(activity, 16) }
         })
 
+        var handled = false
+        fun closeCard(action: (() -> Unit)? = null) {
+            if (handled) return
+            handled = true
+            dialog.dismiss()
+            action?.invoke()
+        }
+
         if (!neutralText.isNullOrBlank()) {
             root.addView(SheetUiKit.buildPrimaryButton(activity, positiveText, danger = danger, colors) {
-                dialog.dismiss()
-                onPositive?.invoke()
+                closeCard(onPositive)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -369,8 +373,7 @@ object DfSheetDialog {
                 ).apply { bottomMargin = SheetUiKit.dp(activity, 8) }
             })
             root.addView(SheetUiKit.buildAccentOutlineButton(activity, neutralText, colors) {
-                dialog.dismiss()
-                onNeutral?.invoke()
+                closeCard(onNeutral)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -379,31 +382,27 @@ object DfSheetDialog {
             })
             if (!negativeText.isNullOrBlank()) {
                 root.addView(SheetUiKit.buildSecondaryButton(activity, negativeText, colors) {
-                    dialog.dismiss()
-                    onNegative?.invoke()
+                    closeCard(onNegative)
                 })
             }
         } else if (!negativeText.isNullOrBlank()) {
             val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
             row.addView(SheetUiKit.buildSecondaryButton(activity, negativeText, colors) {
-                dialog.dismiss()
-                onNegative?.invoke()
+                closeCard(onNegative)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = SheetUiKit.dp(activity, 8)
                 }
             })
             row.addView(SheetUiKit.buildPrimaryButton(activity, positiveText, danger = danger, colors) {
-                dialog.dismiss()
-                onPositive?.invoke()
+                closeCard(onPositive)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f)
             })
             root.addView(row)
         } else {
             root.addView(SheetUiKit.buildPrimaryButton(activity, positiveText, danger = danger, colors) {
-                dialog.dismiss()
-                onPositive?.invoke()
+                closeCard(onPositive)
             })
         }
 
@@ -493,6 +492,7 @@ object DfSheetDialog {
     ): Dialog {
         val colors = currentColors()
         val dialog = SheetUiKit.createBottomSheet(activity)
+        val closeGuard = SheetUiKit.SheetCloseGuard(dialog)
         val root = SheetUiKit.createSheetRoot(activity, title, "", colors)
 
         val tv = TextView(activity).apply {
@@ -531,21 +531,20 @@ object DfSheetDialog {
         }
         if (!actionText.isNullOrBlank()) {
             btnRow.addView(SheetUiKit.buildSecondaryButton(activity, HostStrings.t("close"), colors) {
-                dialog.dismiss()
+                closeGuard.closeAndRun()
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = SheetUiKit.dp(activity, 8)
                 }
             })
             btnRow.addView(SheetUiKit.buildPrimaryButton(activity, actionText, danger = false, colors) {
-                onAction?.invoke()
-                dialog.dismiss()
+                closeGuard.closeAndRun(onAction)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f)
             })
         } else {
             btnRow.addView(SheetUiKit.buildPrimaryButton(activity, HostStrings.t("ok"), danger = false, colors) {
-                dialog.dismiss()
+                closeGuard.closeAndRun()
             })
         }
         root.addView(btnRow)
