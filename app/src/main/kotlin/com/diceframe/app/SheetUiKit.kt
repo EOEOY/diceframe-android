@@ -39,18 +39,15 @@ internal object SheetUiKit {
     fun createBottomSheet(activity: Activity, resizeForIme: Boolean = false): BottomSheetDialog {
         return BottomSheetDialog(activity, R.style.Theme_DiceFrame_BottomSheet).apply {
             dismissWithAnimation = true
+            behavior.apply {
+                skipCollapsed = true
+                isDraggable = true
+                state = BottomSheetBehavior.STATE_EXPANDED
+            }
             setOnShowListener {
-                val container = findViewById<FrameLayout>(
+                findViewById<FrameLayout>(
                     com.google.android.material.R.id.design_bottom_sheet,
-                )
-                if (container != null) {
-                    container.background = ColorDrawable(Color.TRANSPARENT)
-                    BottomSheetBehavior.from(container).apply {
-                        state = BottomSheetBehavior.STATE_EXPANDED
-                        skipCollapsed = true
-                        isDraggable = true
-                    }
-                }
+                )?.background = ColorDrawable(Color.TRANSPARENT)
             }
             window?.apply {
                 setDimAmount(0.62f)
@@ -59,6 +56,19 @@ internal object SheetUiKit {
                     setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
                 }
             }
+        }
+    }
+
+    /** Guards bottom-sheet button actions against double taps during the slide-down exit animation. */
+    internal class SheetCloseGuard(private val dialog: BottomSheetDialog) {
+        private var closing = false
+
+        fun closeAndRun(action: (() -> Unit)? = null) {
+            if (closing) return
+            closing = true
+            // BottomSheetDialog only plays dismissWithAnimation on cancel(), not dismiss().
+            runCatching { dialog.cancel() }
+            action?.invoke()
         }
     }
 
@@ -73,6 +83,7 @@ internal object SheetUiKit {
             val width = (activity.resources.displayMetrics.widthPixels * 0.90f).toInt()
             setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
             setDimAmount(0.66f)
+            setWindowAnimations(R.style.Animation_DiceFrame_CardDialog)
         }
     }
 

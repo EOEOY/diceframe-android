@@ -1112,14 +1112,16 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
 
     // --- Control Center Sheet ---
 
-    private fun dismissControlCenter() {
+    private fun dismissControlCenter(animate: Boolean = true) {
         val dialog = controlCenterDialog
         controlCenterDialog = null
-        runCatching { dialog?.dismiss() }
+        runCatching {
+            if (animate) dialog?.cancel() else dialog?.dismiss()
+        }
     }
 
     private fun showControlCenter() {
-        dismissControlCenter()
+        dismissControlCenter(animate = false)
         val subtitle = if (hostPrefs.isRemoteMode) {
             HostStrings.t("cc_sub_remote", hostPrefs.remoteUrl)
         } else {
@@ -1701,7 +1703,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                     message = "选择对此已配对服务器执行的操作：",
                     positiveText = "连接游玩",
                     onPositive = {
-                        nodesDialog.dismiss()
+                        nodesDialog.cancel()
                         dismissControlCenter()
                         hostPrefs.isRemoteMode = true
                         hostPrefs.remoteUrl = node.baseUrl

@@ -17,4 +17,9 @@
         <item name="android:background">@android:color/transparent</item>
         <item name="backgroundTint">@android:color/transparent</item>
     </style>
+
+    <style name="Animation.DiceFrame.CardDialog" parent="android:Animation.Dialog">
+        <item name="android:windowEnterAnimation">@anim/df_card_enter</item>
+        <item name="android:windowExitAnimation">@anim/df_card_exit</item>
+    </style>
 </resources>
