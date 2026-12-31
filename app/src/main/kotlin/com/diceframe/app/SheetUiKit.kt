@@ -18,7 +18,6 @@ import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.widget.AppCompatTextView
@@ -83,7 +82,6 @@ internal object SheetUiKit {
         subtitle: String,
         colors: SheetColors,
         includeImeInset: Boolean = false,
-        onBack: () -> Unit,
     ): LinearLayout {
         val baseBottomPad = dp(activity, 20)
         return LinearLayout(activity).apply {
@@ -114,7 +112,7 @@ internal object SheetUiKit {
             val topBar = FrameLayout(activity).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(activity, 36),
+                    dp(activity, 20),
                 )
             }
             topBar.addView(View(activity).apply {
@@ -123,13 +121,6 @@ internal object SheetUiKit {
                     cornerRadius = dp(activity, 3).toFloat()
                 }
                 layoutParams = FrameLayout.LayoutParams(dp(activity, 40), dp(activity, 4), Gravity.CENTER)
-            })
-            topBar.addView(buildBackButton(activity, colors, onBack).apply {
-                layoutParams = FrameLayout.LayoutParams(
-                    dp(activity, 34),
-                    dp(activity, 34),
-                    Gravity.START or Gravity.CENTER_VERTICAL,
-                )
             })
             addView(topBar)
 
@@ -420,29 +411,6 @@ internal object SheetUiKit {
 
     fun dp(activity: Activity, value: Int): Int =
         (value * activity.resources.displayMetrics.density).toInt()
-
-    private fun buildBackButton(activity: Activity, colors: SheetColors, onBack: () -> Unit): ImageView {
-        val oval = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(colors.card)
-            setStroke(dp(activity, 1), colors.border)
-        }
-        val mask = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(Color.WHITE)
-        }
-        return ImageView(activity).apply {
-            setImageResource(R.drawable.ic_arrow_back)
-            setColorFilter(colors.primaryText)
-            background = RippleDrawable(ColorStateList.valueOf(colors.ripple), oval, mask)
-            setPadding(dp(activity, 8), dp(activity, 8), dp(activity, 8), dp(activity, 8))
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = HostStrings.t("back")
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { onBack() }
-        }
-    }
 
     private fun buildTileCard(
         activity: Activity,

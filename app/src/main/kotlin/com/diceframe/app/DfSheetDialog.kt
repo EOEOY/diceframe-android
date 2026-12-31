@@ -114,7 +114,7 @@ object DfSheetDialog {
         setPageTheme(isLight)
         val colors = currentColors()
         val dialog = SheetUiKit.createBottomSheet(activity)
-        val root = SheetUiKit.createSheetRoot(activity, title, subtitle, colors) { dialog.dismiss() }
+        val root = SheetUiKit.createSheetRoot(activity, title, subtitle, colors)
 
         val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         for ((index, section) in sections.withIndex()) {
@@ -168,7 +168,7 @@ object DfSheetDialog {
     ): Dialog {
         val colors = currentColors()
         val dialog = SheetUiKit.createBottomSheet(activity)
-        val root = SheetUiKit.createSheetRoot(activity, title, subtitle, colors) { dialog.dismiss() }
+        val root = SheetUiKit.createSheetRoot(activity, title, subtitle, colors)
 
         val listLayout = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         for (item in items) {
@@ -214,7 +214,7 @@ object DfSheetDialog {
             subtitle = subtitle,
             colors = colors,
             includeImeInset = true,
-        ) { dialog.dismiss() }
+        )
 
         val inputs = mutableMapOf<String, EditText>()
         val checkboxes = mutableMapOf<String, CheckBox>()
@@ -493,7 +493,7 @@ object DfSheetDialog {
     ): Dialog {
         val colors = currentColors()
         val dialog = SheetUiKit.createBottomSheet(activity)
-        val root = SheetUiKit.createSheetRoot(activity, title, "", colors) { dialog.dismiss() }
+        val root = SheetUiKit.createSheetRoot(activity, title, "", colors)
 
         val tv = TextView(activity).apply {
             text = content
