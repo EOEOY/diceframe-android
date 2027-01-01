@@ -16,10 +16,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
-import android.os.Handler
-import android.os.Looper
-import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
@@ -30,12 +26,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.ProgressBar
-import android.widget.ScrollView
-import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -56,21 +47,12 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
-import kotlin.math.abs
 
 class MainActivity : AppCompatActivity(), CoreHostActions {
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
-    private lateinit var overlayView: LinearLayout
-    private lateinit var statusTitle: TextView
-    private lateinit var statusSubtitle: TextView
-    private lateinit var progressBar: ProgressBar
-    private lateinit var errorScroll: ScrollView
-    private lateinit var errorText: TextView
-    private lateinit var retryButton: Button
-    private lateinit var scanButton: Button
-    private lateinit var remoteButton: Button
+    private lateinit var startupOverlay: StartupOverlay
     private lateinit var floatingControlButton: FloatingControlButton
 
     private lateinit var hostPrefs: HostPrefs
@@ -86,16 +68,6 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
     private var controlCenterDialog: Dialog? = null
     private var legacyCompatScriptHandler: ScriptHandler? = null
     private val pageThemeScript by lazy { assets.open("webview-theme.js").bufferedReader().use { it.readText() } }
-
-    private val uiHandler = Handler(Looper.getMainLooper())
-    private val dimFloatingButtonRunnable = Runnable {
-        if (::floatingControlButton.isInitialized) {
-            floatingControlButton.animate()
-                .alpha(FLOATING_IDLE_ALPHA)
-                .setDuration(420L)
-                .start()
-        }
-    }
 
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermission: PermissionRequest? = null
@@ -394,7 +366,6 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         runCatching { legacyCompatScriptHandler?.remove() }
         legacyCompatScriptHandler = null
         bridgeHost.onDestroy()
-        uiHandler.removeCallbacks(dimFloatingButtonRunnable)
         ServerStateBus.unsubscribe(stateListener)
         ioExecutor.shutdownNow()
         webView.destroy()
@@ -441,6 +412,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         HostStrings.setLocale(applicationContext, locale)
         runOnUiThread {
             if (::floatingControlButton.isInitialized) {
+                startupOverlay.refreshLabels()
                 floatingControlButton.contentDescription = HostStrings.t("cc_cdesc")
             }
         }
@@ -468,6 +440,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         pageIsLight = theme.isLight
         DfSheetDialog.setPageTheme(theme)
         rootContainer.setBackgroundColor(parsed)
+        startupOverlay.applyTheme(theme)
         floatingControlButton.applyTheme(theme)
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = theme.isLight
@@ -489,99 +462,24 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         }
         rootContainer.addView(webView)
 
-        overlayView = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(24), dp(36), dp(24), dp(24))
-            setBackgroundColor(Color.parseColor("#120F0C"))
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            )
-        }
-
-        statusTitle = TextView(this).apply {
-            text = "DiceFrame"
-            textSize = 24f
-            setTextColor(Color.parseColor("#D8AD52"))
-            gravity = Gravity.CENTER
-        }
-        overlayView.addView(statusTitle)
-
-        statusSubtitle = TextView(this).apply {
-            text = HostStrings.t("preparing_env")
-            textSize = 14f
-            setTextColor(Color.parseColor("#A69B8A"))
-            gravity = Gravity.CENTER
-            setPadding(0, dp(10), 0, dp(16))
-        }
-        overlayView.addView(statusSubtitle)
-
-        progressBar = ProgressBar(this)
-        overlayView.addView(progressBar)
-
-        errorText = TextView(this).apply {
-            textSize = 11f
-            setTextColor(Color.parseColor("#FCA5A5"))
-            setTextIsSelectable(true)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-        }
-        errorScroll = ScrollView(this).apply {
-            visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#1A1510"))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f,
-            ).apply {
-                topMargin = dp(12)
-                bottomMargin = dp(12)
-            }
-            addView(errorText)
-        }
-        overlayView.addView(errorScroll)
-
-        val buttonRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(0, dp(12), 0, 0)
-        }
-
-        retryButton = Button(this).apply {
-            text = HostStrings.t("retry_start")
-            visibility = View.GONE
-            setOnClickListener {
+        startupOverlay = StartupOverlay(
+            activity = this,
+            onRetry = {
                 loadedOrigin = ""
-                DiceFrameService.restart(this@MainActivity)
-            }
-        }
-        buttonRow.addView(retryButton)
-
-        scanButton = Button(this).apply {
-            text = "扫一扫"
-            setOnClickListener { launchQrScanner() }
-        }
-        buttonRow.addView(scanButton)
-
-        remoteButton = Button(this).apply {
-            text = HostStrings.t("control_or_remote")
-            setOnClickListener { showControlCenter() }
-        }
-        buttonRow.addView(remoteButton)
-        overlayView.addView(buttonRow)
-        rootContainer.addView(overlayView)
+                startupOverlay.render(ServerSnapshot(phase = ServerPhase.STARTING))
+                DiceFrameService.restart(this)
+            },
+            onScan = { launchQrScanner() },
+            onRemote = { showPairedNodesSheet(allowManualEntry = true) },
+        )
+        rootContainer.addView(startupOverlay)
 
         floatingControlButton = FloatingControlButton(this).apply {
             contentDescription = HostStrings.t("cc_cdesc")
-            layoutParams = FrameLayout.LayoutParams(dp(42), dp(42), Gravity.CENTER_VERTICAL or Gravity.END).apply {
-                marginEnd = dp(10)
-            }
-
-            installDraggableClick(this) {
+            setOnClickListener {
                 hapticsManager.playEvent("select")
                 showControlCenter()
             }
-            alpha = FLOATING_IDLE_ALPHA
         }
         rootContainer.addView(floatingControlButton)
 
@@ -603,68 +501,6 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
             windowInsets
         }
         ViewCompat.requestApplyInsets(rootContainer)
-    }
-
-    private fun wakeFloatingButton(autoDimDelayMs: Long = FLOATING_IDLE_DELAY_MS) {
-        uiHandler.removeCallbacks(dimFloatingButtonRunnable)
-        if (::floatingControlButton.isInitialized) {
-            floatingControlButton.animate().cancel()
-            floatingControlButton.animate()
-                .alpha(FLOATING_ACTIVE_ALPHA)
-                .setDuration(140L)
-                .start()
-            if (autoDimDelayMs > 0L) {
-                uiHandler.postDelayed(dimFloatingButtonRunnable, autoDimDelayMs)
-            }
-        }
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    private fun installDraggableClick(target: View, onClick: () -> Unit) {
-        var downRawX = 0f
-        var downRawY = 0f
-        var startTx = 0f
-        var startTy = 0f
-        var dragging = false
-        val slop = dp(6).toFloat()
-
-        target.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    wakeFloatingButton(autoDimDelayMs = 0L)
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    startTx = v.translationX
-                    startTy = v.translationY
-                    dragging = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    if (!dragging && (abs(dx) > slop || abs(dy) > slop)) {
-                        dragging = true
-                    }
-                    if (dragging) {
-                        v.translationX = startTx + dx
-                        v.translationY = startTy + dy
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    wakeFloatingButton()
-                    if (!dragging) {
-                        onClick()
-                    }
-                    true
-                }
-                MotionEvent.ACTION_CANCEL -> {
-                    wakeFloatingButton()
-                    true
-                }
-                else -> false
-            }
-        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -859,16 +695,12 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
 
     private fun renderLocalSnapshot(snap: ServerSnapshot) {
         when (snap.phase) {
-            ServerPhase.STOPPED, ServerPhase.EXTRACTING, ServerPhase.STARTING -> {
-                overlayView.visibility = View.VISIBLE
+            ServerPhase.STOPPED, ServerPhase.EXTRACTING, ServerPhase.STARTING, ServerPhase.ERROR -> {
                 webView.visibility = View.INVISIBLE
-                progressBar.visibility = View.VISIBLE
-                errorScroll.visibility = View.GONE
-                retryButton.visibility = View.GONE
-                statusSubtitle.text = snap.message.ifBlank { HostStrings.t("starting_engine") }
+                startupOverlay.render(snap)
             }
             ServerPhase.READY -> {
-                overlayView.visibility = View.GONE
+                startupOverlay.hide()
                 webView.visibility = View.VISIBLE
                 activeLocalOrigin = OriginGuard.normalizeOrigin(snap.url).orEmpty()
                 updateBridgeAllowedOrigins(
@@ -889,15 +721,6 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                     webView.loadUrl(target)
                 }
             }
-            ServerPhase.ERROR -> {
-                overlayView.visibility = View.VISIBLE
-                webView.visibility = View.INVISIBLE
-                progressBar.visibility = View.GONE
-                errorScroll.visibility = View.VISIBLE
-                retryButton.visibility = View.VISIBLE
-                statusSubtitle.text = snap.message
-                errorText.text = snap.errorDetail
-            }
         }
     }
 
@@ -912,7 +735,7 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         }
         ServerStateBus.unsubscribe(stateListener)
         DiceFrameService.stop(this)
-        overlayView.visibility = View.GONE
+        startupOverlay.hide()
         webView.visibility = View.VISIBLE
         loadedOrigin = origin
         if (forceInjectToken) {
@@ -1674,14 +1497,18 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         }
     }
 
-    private fun showPairedNodesSheet() {
+    private fun showPairedNodesSheet(allowManualEntry: Boolean = false) {
         val nodes = hostPrefs.listPairedNodes()
         if (nodes.isEmpty()) {
+            if (allowManualEntry) {
+                promptRemoteUrlDialog()
+                return
+            }
             DfSheetDialog.showConfirm(
                 activity = this,
-                title = "已配对服务器",
-                message = "暂无已配对的 DiceFrame 服务器。\n\n可在 PC/服务端设置页生成配对二维码后点击「扫一扫」完成免密配对。",
-                positiveText = "去扫一扫",
+                title = HostStrings.t("cc_tile_paired"),
+                message = HostStrings.t("paired_empty"),
+                positiveText = HostStrings.t("startup_scan"),
                 onPositive = {
                     dismissControlCenter()
                     launchQrScanner()
@@ -1694,14 +1521,14 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         val items = nodes.map { node ->
             DfSheetDialog.ActionItem(
                 title = node.baseUrl,
-                subtitle = "点击连接游玩或移除配对凭据",
-                badge = "已配对",
+                subtitle = HostStrings.t("paired_hint"),
+                badge = HostStrings.t("paired_badge"),
             ) {
                 DfSheetDialog.showConfirm(
                     activity = this,
                     title = node.baseUrl,
-                    message = "选择对此已配对服务器执行的操作：",
-                    positiveText = "连接游玩",
+                    message = HostStrings.t("paired_action"),
+                    positiveText = HostStrings.t("remote_connect"),
                     onPositive = {
                         nodesDialog.cancel()
                         dismissControlCenter()
@@ -1709,12 +1536,12 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
                         hostPrefs.remoteUrl = node.baseUrl
                         openRemoteServer(node.baseUrl, forceInjectToken = true)
                     },
-                    neutralText = "移除配对",
+                    neutralText = HostStrings.t("paired_remove"),
                     onNeutral = {
                         hostPrefs.removePairedNode(node.origin)
-                        Toast.makeText(this, "已移除 ${node.origin}", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, HostStrings.t("paired_removed", node.origin), Toast.LENGTH_SHORT).show()
                         nodesDialog.dismiss()
-                        showPairedNodesSheet()
+                        showPairedNodesSheet(allowManualEntry)
                     },
                     negativeText = HostStrings.t("cancel"),
                 )
@@ -1722,9 +1549,11 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         }
         nodesDialog = DfSheetDialog.showActionSheet(
             activity = this,
-            title = "已配对服务器",
-            subtitle = "设备令牌按精确 Origin 隔离保存",
+            title = HostStrings.t("cc_tile_paired"),
+            subtitle = HostStrings.t("paired_origin"),
             items = items,
+            footerActionText = HostStrings.t(if (allowManualEntry) "remote_manual" else "close"),
+            onFooterAction = if (allowManualEntry) ::promptRemoteUrlDialog else null,
             dismissOnItemClick = false,
         )
     }
@@ -2033,8 +1862,6 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         }
     }
 
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
     /**
      * Re-binds both the AndroidX `WebMessageListener` bridge and an origin-scoped
      * legacy direct-method shim on `window.__DF_ANDROID__` so older WebUI bundles
@@ -2111,8 +1938,5 @@ class MainActivity : AppCompatActivity(), CoreHostActions {
         private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
         private const val KEY_SKIPPED_VERSION_CODE = "skipped_version_code"
         private const val AUTO_UPDATE_COOLDOWN_MS = 12L * 60L * 60L * 1000L
-        private const val FLOATING_IDLE_ALPHA = 0.28f
-        private const val FLOATING_ACTIVE_ALPHA = 0.95f
-        private const val FLOATING_IDLE_DELAY_MS = 3000L
     }
 }

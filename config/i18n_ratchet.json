@@ -4,7 +4,7 @@
     "app/src/main/kotlin/com/diceframe/app/FileShareBridge.kt": 6,
     "app/src/main/kotlin/com/diceframe/app/HapticsManager.kt": 11,
     "app/src/main/kotlin/com/diceframe/app/LocalCardVaultBridge.kt": 9,
-    "app/src/main/kotlin/com/diceframe/app/MainActivity.kt": 155,
+    "app/src/main/kotlin/com/diceframe/app/MainActivity.kt": 143,
     "app/src/main/kotlin/com/diceframe/app/NativeAudioRecorder.kt": 5,
     "app/src/main/kotlin/com/diceframe/app/NfcController.kt": 10,
     "app/src/main/kotlin/com/diceframe/app/NfcProtocol.kt": 1,

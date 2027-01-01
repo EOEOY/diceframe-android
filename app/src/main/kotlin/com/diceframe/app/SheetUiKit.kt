@@ -44,13 +44,8 @@ internal object SheetUiKit {
                 isDraggable = true
                 state = BottomSheetBehavior.STATE_EXPANDED
             }
-            setOnShowListener {
-                findViewById<FrameLayout>(
-                    com.google.android.material.R.id.design_bottom_sheet,
-                )?.background = ColorDrawable(Color.TRANSPARENT)
-            }
+            bindSheetScrim()
             window?.apply {
-                setDimAmount(0.62f)
                 if (resizeForIme) {
                     @Suppress("DEPRECATION")
                     setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
